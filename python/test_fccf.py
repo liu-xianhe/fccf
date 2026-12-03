@@ -19,6 +19,7 @@ from fccf import (
     Node,
     Status,
     crc16,
+    crc32,
     frame_len,
 )
 
@@ -74,13 +75,16 @@ class FccfTest(unittest.TestCase):
         self.assertEqual(crc16(bytes(5)), 0x0024)
         self.assertEqual(crc16(b"123456789"), 0x4B37)
         self.assertEqual(crc16(b""), 0xFFFF)
+        self.assertEqual(crc32(bytes(5)), 0xC622F71D)
+        self.assertEqual(crc32(b"123456789"), 0xCBF43926)
+        self.assertEqual(crc32(b""), 0x00000000)
 
     def test_frame_len_vectors(self):
         cases = [
             ("AF 24 05", 3),
             ("AF 25 05 01 00", 5),
             ("AF 65 05 01 00 FF 45", 7),
-            ("AF B4 A5 00 00 01 00 00 05", 9),
+            ("AF B4 A5 00 01 00 05", 7),
             ("AF 01 04 01 02 03 04", 7),
         ]
         for text, want in cases:
@@ -111,7 +115,7 @@ class FccfTest(unittest.TestCase):
     def test_encode_with_address(self):
         n, cap = make_node(addr=1)
         self.assertEqual(n.send_cmd(0xA5, 5), Status.OK)
-        self.assertEqual(cap.hex(), "AF B4 A5 00 00 01 00 00 05")
+        self.assertEqual(cap.hex(), "AF B4 A5 00 01 00 05")
 
     def test_encode_cmd_with_crc_and_data(self):
         n, cap = make_node(crc=True)
@@ -130,7 +134,7 @@ class FccfTest(unittest.TestCase):
             (dict(), 0, 5, b"\x00", "AF 25 05 01 00"),
             (dict(crc=True), 0, 5, b"\x00", "AF 65 05 01 00 FF 45"),
             (dict(), 0, 0, hx("01 02 03 04"), "AF 01 04 01 02 03 04"),
-            (dict(addr=1), 0xA5, 5, b"", "AF B4 A5 00 00 01 00 00 05"),
+            (dict(addr=1), 0xA5, 5, b"", "AF B4 A5 00 01 00 05"),
             (dict(), 0, 5, hx("DE AD BE EF"), "AF 25 05 04 DE AD BE EF"),
             (dict(echo=False), 0, 0x5245, b"\x03", "AF 09 45 52 01 03"),
         ]
@@ -230,7 +234,7 @@ class FccfTest(unittest.TestCase):
         hits = []
         n, cap = make_node(addr=1)
         n.bind_cmd(5, lambda f, r: hits.append(f.cmd))
-        self.assertEqual(n.feed(hx("AF B4 A5 00 00 01 00 00 05")), 1)
+        self.assertEqual(n.feed(hx("AF B4 A5 00 01 00 05")), 1)
         self.assertEqual(hits, [])
         self.assertEqual(cap.hex(), "")
 
@@ -470,9 +474,9 @@ class FccfTest(unittest.TestCase):
 
     def test_crc_tail_not_fitting_invalidates_frame(self):
         hits = []
-        n, _ = make_node(crc=True, cap=12)
+        n, _ = make_node(crc=True, cap=11)
         n.bind_cmd(5, lambda f, r: hits.append(f.cmd))
-        bad = hx("AF DC 01 01 01 01 01 01 05 00 00 00") + hx("AF 24 05")
+        bad = hx("AF DC 01 01 01 01 05 00 00 00 00 00") + hx("AF 24 05")
         self.assertEqual(n.feed(bad), 1)
         self.assertEqual(hits, [5])
         st = n.stats()
@@ -495,6 +499,34 @@ class FccfTest(unittest.TestCase):
         n.feed(hx("AF 24 05"))
         self.assertEqual(snap.frames, 0)
         self.assertEqual(n.stats().frames, 1)
+
+
+    def test_crc32_with_four_byte_length(self):
+        pre = 2 + 1 + 4 + 65536
+        total = pre + 4
+        src = bytes([0x5A]) * 65536
+
+        n, cap = make_node(crc=True, echo=False, cap=total + 16)
+        self.assertEqual(n.send_cmd_data(0, 5, src), Status.OK)
+        self.assertEqual(len(cap.buf), total)
+        self.assertEqual(cap.buf[1], 0x47)  # CRC + 1B 指令 + 4B 长度
+        self.assertEqual(cap.buf[2], 0x05)
+        self.assertEqual(cap.buf[5], 0x01)  # 65536 = 00 00 01 00
+        self.assertEqual(crc32(cap.buf[:pre]), 0xB8B5E6CC)
+        self.assertEqual(cap.buf[pre:pre + 4], hx("CC E6 B5 B8"))
+        self.assertEqual(frame_len(cap.buf[:7]), total)
+        self.assertEqual(frame_len(cap.buf), total)
+
+        rx, _ = make_node(crc=True, echo=False, cap=total + 16)
+        hits = []
+        rx.bind_cmd_data(5, lambda f, r: hits.append(f.cmd))
+        self.assertEqual(rx.feed(cap.buf), 1)
+        self.assertEqual(hits, [5])
+
+        bad = bytearray(cap.buf)
+        bad[pre] ^= 1
+        self.assertEqual(rx.feed(bad), 0)
+        self.assertEqual(hits, [5])
 
 
 if __name__ == "__main__":

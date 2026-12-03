@@ -1,7 +1,8 @@
 //! FCCF v0.4 协议实现（Rust）
 //!
 //! 与 C 版（`c/src/fccf.c`）、Zig 版（`zig/fccf.zig`）行为一致：可变长控制字节、
-//! 3 字节地址、指令回显、CRC16-Modbus、10 ms 单轮超时 / 50 ms 事务预算、从机去重。
+//! 2 字节地址、指令回显、长度字段 4 字节时用 CRC32-ISO-HDLC（否则 CRC16-Modbus）、
+//! 10 ms 单轮超时 / 50 ms 事务预算、从机去重。
 //!
 //! 接收处理按指令号绑定闭包，闭包捕获的数据就是这条指令的上下文：
 //!
@@ -29,7 +30,7 @@
 //! ```
 
 pub const HEAD_FLAG: u8 = 0xAF;
-pub const ADDR_BYTES: usize = 3;
+pub const ADDR_BYTES: usize = 2;
 
 pub const CTRL_M_S: u8 = 0x80;
 pub const CTRL_CRC: u8 = 0x40;
@@ -48,9 +49,13 @@ pub const RESYNC_TRIES: u32 = 4;
 pub const RX_MIN: usize = 4;
 pub const TX_MIN: usize = 6;
 
-pub const ADDR_NONE: u32 = 0x000000;
-pub const ADDR_MAX: u32 = 0xFFFFFE;
-pub const ADDR_RESERVED: u32 = 0xFFFFFF;
+pub const ADDR_NONE: u32 = 0x0000;
+pub const ADDR_MAX: u32 = 0xFFFE;
+pub const ADDR_RESERVED: u32 = 0xFFFF;
+
+/// 帧尾校验宽度：长度字段 4 字节 -> 4 字节 CRC32，否则 2 字节 CRC16
+pub const CRC16_BYTES: usize = 2;
+pub const CRC32_BYTES: usize = 4;
 
 /// 错误绑定的兜底码
 pub const ERR_ANY: u8 = 0xFF;
@@ -215,6 +220,24 @@ pub fn crc16(data: &[u8]) -> u16 {
     crc
 }
 
+/// CRC-32/ISO-HDLC（zlib 兼容）：poly 0xEDB88320（反射），init/xorout 0xFFFFFFFF。
+/// 与 C 版 Crc32ISOHDLC 一致："123456789" -> 0xCBF43926。
+pub fn crc32(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ if crc & 1 != 0 { 0xEDB8_8320 } else { 0 };
+        }
+    }
+    crc ^ 0xFFFF_FFFF
+}
+
+/// 帧尾校验字节数（入参为长度字段实际字节数）
+fn crc_bytes(len_size: usize) -> usize {
+    if len_size == 4 { CRC32_BYTES } else { CRC16_BYTES }
+}
+
 fn put_le(buf: &mut [u8], v: u32, nbytes: usize) {
     for i in 0..nbytes {
         buf[i] = (v >> (8 * i)) as u8;
@@ -257,7 +280,7 @@ pub fn frame_len(bytes: &[u8]) -> Option<usize> {
     need = need.checked_add(ls)?.checked_add(ulen)?;
 
     if cb & CTRL_CRC != 0 {
-        need += 2;
+        need += crc_bytes(ls);
     }
     // 与 C 版 int 返回值对齐：超过 int32 可表达的帧视为非法
     if need > 0x7FFF_FFFF {
@@ -307,7 +330,7 @@ fn encode(
         + us
         + ls
         + ulen
-        + if crc { 2 } else { 0 };
+        + if crc { crc_bytes(ls) } else { 0 };
     if total > tx.len() {
         return Err(Error::NoSpace);
     }
@@ -358,9 +381,15 @@ fn encode(
         i += data.len();
     }
     if crc {
-        let c = crc16(&tx[..i]);
-        put_le(&mut tx[i..], c as u32, 2);
-        i += 2;
+        // 覆盖范围：校验字段之前的全部字节
+        let nb = crc_bytes(ls);
+        let c = if ls == 4 {
+            crc32(&tx[..i])
+        } else {
+            crc16(&tx[..i]) as u32
+        };
+        put_le(&mut tx[i..], c, nb);
+        i += nb;
     }
     Ok(i)
 }
@@ -396,7 +425,7 @@ pub struct Node<'a> {
     pend_dst: u32,
 
     dup_valid: bool,
-    dup_crc: u16,
+    dup_crc: u32,
     dup_tick: u32,
     dup_len: usize,
 
@@ -636,10 +665,19 @@ impl<'a> Node<'a> {
         self.ctrl = 0;
     }
 
+    /// 当前接收帧期望的校验字节数（0 = 无校验）
+    fn rx_crc_bytes(&self) -> usize {
+        if self.ctrl & CTRL_CRC != 0 {
+            crc_bytes(self.len_size as usize)
+        } else {
+            0
+        }
+    }
+
     fn go_crc(&mut self) {
         if self.ctrl & CTRL_CRC != 0 {
             self.st = State::Crc;
-            self.need = 2;
+            self.need = self.rx_crc_bytes() as u32;
             self.value = 0;
         } else {
             self.st = State::Done;
@@ -647,7 +685,7 @@ impl<'a> Node<'a> {
     }
 
     fn go_data(&mut self) -> bool {
-        let tail = usize::from(self.ctrl & CTRL_CRC != 0) * 2;
+        let tail = self.rx_crc_bytes();
         let room = self.cfg.rx_buf.len().saturating_sub(self.pos);
         if room < tail || self.data_len as usize > room - tail {
             // 装不下：这一帧作废。need 此时已是 0，状态若留在 Len/User，
@@ -798,11 +836,17 @@ impl<'a> Node<'a> {
                 }
             }
             State::Crc => {
-                self.value |= (b as u32) << (8 * (2 - self.need));
+                let width = self.rx_crc_bytes();
+                self.value |= (b as u32) << (8 * (width as u32 - self.need));
                 self.need -= 1;
                 if self.need == 0 {
-                    let end = self.pos - 2;
-                    if crc16(&self.cfg.rx_buf[..end]) != self.value as u16 {
+                    let end = self.pos - width; // 校验字段之前的所有字节
+                    let ok = if width == CRC32_BYTES {
+                        crc32(&self.cfg.rx_buf[..end]) == self.value
+                    } else {
+                        crc16(&self.cfg.rx_buf[..end]) == self.value as u16
+                    };
+                    if !ok {
                         return Step::Fail;
                     }
                     self.st = State::Done;
@@ -990,8 +1034,8 @@ impl<'a> Node<'a> {
             return;
         }
 
-        let crc_len = self.pos - usize::from(self.ctrl & CTRL_CRC != 0) * 2;
-        let fp = crc16(&self.cfg.rx_buf[..crc_len]);
+        let crc_len = self.pos - self.rx_crc_bytes();
+        let fp = crc32(&self.cfg.rx_buf[..crc_len]); // 去重指纹，与帧校验宽度无关
 
         // 去重：窗口内重复请求 -> 重发缓存应答
         if self.dup_valid
@@ -1255,12 +1299,12 @@ mod tests {
         let cap = Cap::new();
         let (mut tx, mut rx, mut dup) = ([0u8; 64], [0u8; 64], [0u8; 64]);
         let mut n = node(
-            0x000001, false, true, false, &mut tx, &mut rx, &mut dup, &cap,
+            0x0001, false, true, false, &mut tx, &mut rx, &mut dup, &cap,
         );
         n.send_cmd(0xA5, 5).unwrap();
         assert_eq!(
             cap.bytes(),
-            vec![0xAF, 0xB4, 0xA5, 0x00, 0x00, 0x01, 0x00, 0x00, 0x05]
+            vec![0xAF, 0xB4, 0xA5, 0x00, 0x01, 0x00, 0x05]
         );
     }
 
@@ -1507,8 +1551,8 @@ mod tests {
             Some(7)
         );
         assert_eq!(
-            frame_len(&[0xAF, 0xB4, 0xA5, 0x00, 0x00, 0x01, 0x00, 0x00, 0x05]),
-            Some(9)
+            frame_len(&[0xAF, 0xB4, 0xA5, 0x00, 0x01, 0x00, 0x05]),
+            Some(7)
         );
         assert_eq!(
             frame_len(&[0xAF, 0x01, 0x04, 0x01, 0x02, 0x03, 0x04]),
@@ -1838,7 +1882,7 @@ mod tests {
     #[test]
     fn crc_tail_not_fitting_invalidates_frame() {
         let cap = Cap::new();
-        let (mut tx, mut rx) = ([0u8; 64], [0u8; 12]);
+        let (mut tx, mut rx) = ([0u8; 64], [0u8; 11]);
         let mut cfg = Config::new(&mut tx, &mut rx);
         cfg.crc = true;
         cfg.echo = true;
@@ -1858,11 +1902,57 @@ mod tests {
         })
         .unwrap();
 
-        // 1+1+3+3+4 = 12 字节刚好填满缓冲，但 CRC 没地方放
-        let bad = [0xAF, 0xDC, 1, 1, 1, 1, 1, 1, 5, 0, 0, 0, 0xAF, 0x24, 0x05];
+        // 1+1+2+2+4 = 10 字节头部，11 字节缓冲放不下 2 字节 CRC
+        let bad = [0xAF, 0xDC, 1, 1, 1, 1, 5, 0, 0, 0, 0, 0, 0xAF, 0x24, 0x05];
         assert_eq!(n.feed(&bad), 1); // 残帧丢弃，后面的真帧照收
         assert_eq!(cmds.get(), 1);
         let st = n.stats();
         assert_eq!((st.drop, st.frames), (1, 1));
+    }
+
+    #[test]
+    fn crc32_vectors() {
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+        assert_eq!(crc32(&[0u8; 5]), 0xC622_F71D);
+        assert_eq!(crc32(&[]), 0x0000_0000);
+    }
+
+    #[test]
+    fn crc32_with_four_byte_length() {
+        const PRE: usize = 2 + 1 + 4 + 65536; // 头+控制字 + 指令 + 4B 长度 + 数据
+        const TOTAL: usize = PRE + 4;
+        let src = vec![0x5Au8; 65536];
+        let cap = Cap::new();
+        let mut tx = vec![0u8; TOTAL + 16];
+        let mut rx_send = vec![0u8; TOTAL + 16];
+        let mut dup = [0u8; 8];
+        let mut n = node(0, true, false, false, &mut tx, &mut rx_send, &mut dup, &cap);
+        n.send_cmd_data(0, 5, &src).unwrap();
+
+        let frame = cap.bytes();
+        assert_eq!(frame.len(), TOTAL);
+        assert_eq!(frame[1], 0x47); // CRC + 1B 指令 + 4B 长度
+        assert_eq!(frame[2], 0x05);
+        assert_eq!(frame[5], 0x01); // 65536 = 00 00 01 00
+        assert_eq!(crc32(&frame[..PRE]), 0xB8B5_E6CC); // 覆盖校验字段前全部字节
+        assert_eq!(&frame[PRE..PRE + 4], &[0xCC, 0xE6, 0xB5, 0xB8]); // 小端
+        assert_eq!(frame_len(&frame[..7]), Some(TOTAL));
+        assert_eq!(frame_len(&frame), Some(TOTAL));
+
+        let cap2 = Cap::new();
+        let mut tx2 = [0u8; 64];
+        let mut rx_recv = vec![0u8; TOTAL + 16];
+        let mut dup2 = [0u8; 8];
+        let mut rx = node(0, true, false, false, &mut tx2, &mut rx_recv, &mut dup2, &cap2);
+        let hits = Rc::new(Cell::new(0u32));
+        let h = hits.clone();
+        rx.bind_cmd_data(5, move |_f, _resp| h.set(h.get() + 1)).unwrap();
+        assert_eq!(rx.feed(&frame), 1);
+        assert_eq!(hits.get(), 1);
+
+        let mut bad = frame.clone();
+        bad[PRE] ^= 1;
+        assert_eq!(rx.feed(&bad), 0);
+        assert_eq!(hits.get(), 1);
     }
 }

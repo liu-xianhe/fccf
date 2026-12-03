@@ -1,5 +1,6 @@
 #include <string.h>
 
+#include "../src/crc.h"
 #include "../src/fccf.h"
 #include "test.h"
 
@@ -12,6 +13,19 @@ static uint8_t dup_buf[64];
 static uint8_t out[256];
 static uint32_t out_len;
 static uint32_t out_cnt;
+
+/* CRC32 用例: 长度字段 4 字节需要 > 65535 字节数据 */
+static uint8_t big_tx[65536u + 32u];
+static uint8_t big_rx[65536u + 32u];
+static uint8_t big_src[65536u];
+static uint32_t big_out_len;
+
+static void big_write(void *ctx, const uint8_t *data, uint32_t len)
+{
+    (void)ctx;
+    (void)data;
+    big_out_len = len;
+}
 
 /* 严格模式开关: setup() 会把它写进配置, 用例用完记得清掉 */
 static bool g_strict;
@@ -196,11 +210,11 @@ int main(void)
     TEST(fccf_send_cmd(&n, 0, 5) == FCCF_OK);
     TEST(eq_hex(out, out_len, "AF 24 05"));
 
-    /* 2. 编码: 主从地址 + 回显 -> AF B4 A5 00 00 01 00 00 05 */
+    /* 2. 编码: 主从地址 + 回显 -> AF B4 A5 00 01 00 05 (地址各 2 字节) */
     out_clear();
-    setup(&n, 0x000001, 0x0000A5, false, true, false);
+    setup(&n, 0x0001, 0x00A5, false, true, false);
     TEST(fccf_send_cmd(&n, 0, 5) == FCCF_OK);
-    TEST(eq_hex(out, out_len, "AF B4 A5 00 00 01 00 00 05"));
+    TEST(eq_hex(out, out_len, "AF B4 A5 00 01 00 05"));
 
     /* 3. 编码: 指令 + 数据 + 校验 -> AF 65 05 01 00 FF 45 */
     out_clear();
@@ -428,7 +442,7 @@ int main(void)
     TEST(fccf_frame_len((const uint8_t *)"\xAF\x24\x05", 3) == 3);
     TEST(fccf_frame_len((const uint8_t *)"\xAF\x25\x05\x01\x00", 5) == 5);
     TEST(fccf_frame_len((const uint8_t *)"\xAF\x65\x05\x01\x00\xFF\x45", 7) == 7);
-    TEST(fccf_frame_len((const uint8_t *)"\xAF\xB4\xA5\x00\x00\x01\x00\x00\x05", 9) == 9);
+    TEST(fccf_frame_len((const uint8_t *)"\xAF\xB4\xA5\x00\x01\x00\x05", 7) == 7);
     TEST(fccf_frame_len((const uint8_t *)"\xAF\x01\x04\x01\x02\x03\x04", 7) == 7);
 
     /* 30. 帧长预判: 信息不足 / 帧头不对 / 字段非法返回 -1 */
@@ -699,9 +713,9 @@ int main(void)
      *     (旧实现里 need 已归零, 下一字节会做 8*4=32 位左移, 属 UB) */
     {
         fccf_config cfg = fccf_config_default();
-        uint8_t small_rx[12];
+        uint8_t small_rx[11];
         static const uint8_t bad[] = {
-            0xAF, 0xDC, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x05, 0x00, 0x00, 0x00,
+            0xAF, 0xDC, 0x01, 0x01, 0x01, 0x01, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00,
             0xAF, 0x24, 0x05,
         };
         fccf_stats st;
@@ -711,7 +725,7 @@ int main(void)
         cfg.tx_buf = tx_buf;
         cfg.tx_cap = sizeof(tx_buf);
         cfg.rx_buf = small_rx;
-        cfg.rx_cap = sizeof(small_rx); /* 12 字节: 刚好放下 4 字节指令, 没有 CRC 的位置 */
+        cfg.rx_cap = sizeof(small_rx); /* 11 字节: 放得下 4 字节指令头部, 放不下 2 字节 CRC */
         cfg.write = fake_write;
         TEST(fccf_init(&n, &cfg) == FCCF_OK);
 
@@ -724,6 +738,64 @@ int main(void)
         TEST(cmd_cnt == 1 && last_cmd == 5);
         fccf_stats_get(&n, &st);
         TEST(st.drop == 1 && st.frames == 1);
+    }
+
+    /* 48. len_size=4 -> 4 字节 CRC32-ISO-HDLC: 编码 / 帧长 / 解码 / 坏校验 */
+    {
+        fccf_config cfg = fccf_config_default();
+        fccf n, rx;
+        fccf_stats st;
+        uint32_t i;
+        uint32_t pre = 2u + 1u + 4u + 65536u; /* 帧头+控制字 + 1B 指令 + 4B 长度 + 数据 */
+        uint32_t total = pre + 4u;
+
+        for (i = 0; i < 65536u; i++)
+            big_src[i] = 0x5A;
+        big_out_len = 0;
+
+        cfg.addr = 0;
+        cfg.dst = 0;
+        cfg.crc = true;
+        cfg.echo = false;
+        cfg.tx_buf = big_tx;
+        cfg.tx_cap = sizeof(big_tx);
+        cfg.rx_buf = big_rx;
+        cfg.rx_cap = sizeof(big_rx);
+        cfg.write = big_write;
+        TEST(fccf_init(&n, &cfg) == FCCF_OK);
+        TEST(fccf_send_cmd_data(&n, 0, 5, big_src, 65536u) == FCCF_OK);
+        TEST(big_out_len == total);
+        TEST(big_tx[1] == 0x47); /* CRC + 1B 指令 + 4B 长度 */
+        TEST(big_tx[2] == 0x05 && big_tx[3] == 0x00 &&
+             big_tx[4] == 0x00 && big_tx[5] == 0x01 &&
+             big_tx[6] == 0x00); /* 指令 5 + 长度 65536 小端 */
+        TEST(Crc32ISOHDLC(big_tx, pre) == 0xB8B5E6CCu); /* 覆盖校验字段前全部字节 */
+        TEST(big_tx[pre] == 0xCC && big_tx[pre + 1] == 0xE6 &&
+             big_tx[pre + 2] == 0xB5 && big_tx[pre + 3] == 0xB8);
+        TEST(fccf_frame_len(big_tx, 6) == -1); /* 长度域还没收全 */
+        TEST(fccf_frame_len(big_tx, 7) == (int)total);
+        TEST(fccf_frame_len(big_tx, pre + 4u) == (int)total);
+
+        /* 解码: CRC32 通过, 数据长度正确 */
+        cfg.tx_buf = tx_buf;
+        cfg.tx_cap = sizeof(tx_buf);
+        cfg.write = fake_write;
+        TEST(fccf_init(&rx, &cfg) == FCCF_OK);
+        reset_counters();
+        out_clear();
+        fccf_bind_cmd_data(&rx, 5, on_cmd, NULL);
+        fccf_bind_error(&rx, FCCF_ERR_FRAME, on_err_frame, NULL);
+        TEST(fccf_feed(&rx, big_tx, total) == 1);
+        TEST(cmd_cnt == 1 && last_cmd == 5 && last_len == 65536u);
+        TEST(err_frame_cnt == 0);
+
+        /* 破坏 CRC 低字节: 必须整帧丢弃并上报一次 ERR_FRAME */
+        reset_counters();
+        big_tx[pre] ^= 0x01;
+        TEST(fccf_feed(&rx, big_tx, total) == 0);
+        TEST(cmd_cnt == 0 && err_frame_cnt == 1);
+        fccf_stats_get(&rx, &st);
+        TEST(st.bad == 1 && st.frames == 1);
     }
 
     return TEST_REPORT();

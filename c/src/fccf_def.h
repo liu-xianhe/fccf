@@ -7,10 +7,11 @@
 
 /* ---------------- 控制字节 (bit7 -> bit0) ----------------
  *
- *  bit7   m_s      0=单地址  1=主从模式(额外带 3 字节源地址)
- *  bit6   crc      0=无校验  1=帧尾 2 字节 CRC16-Modbus
+ *  bit7   m_s      0=单地址  1=主从模式(额外带 2 字节源地址)
+ *  bit6   crc      0=无校验  1=帧尾带校验: len_size=4 时 4 字节 CRC32,
+ *                                        否则 2 字节 CRC16-Modbus
  *  bit5   echo     0=普通应答 1=指令回显(应答回填请求指令号)
- *  bit4   addr_en  0=无地址段 1=携带 3 字节目标地址
+ *  bit4   addr_en  0=无地址段 1=携带 2 字节目标地址
  *  bit3:2 user_size  0/1/2/3 -> 无 / 1 / 2 / 4 字节
  *  bit1:0 len_size   0/1/2/3 -> 无 / 1 / 2 / 4 字节
  */
@@ -30,11 +31,15 @@
 #define FCCF_SIZE_2    2u
 #define FCCF_SIZE_4    3u
 
-/* 地址 */
-#define FCCF_ADDR_BYTES    3u          /* 地址固定 3 字节, 小端 */
-#define FCCF_ADDR_NONE     0x000000ul  /* 保留: 无地址, 不可分配 */
-#define FCCF_ADDR_MAX      0xFFFFFEul  /* 可分配上限 */
-#define FCCF_ADDR_RESERVED 0xFFFFFFul  /* 保留: v0.1 广播值, 不再分配 */
+/* 地址: addr_en=1 时固定 2 字节小端; 目标/源地址同宽 */
+#define FCCF_ADDR_BYTES    2u          /* 地址固定 2 字节, 小端 */
+#define FCCF_ADDR_NONE     0x0000ul    /* 保留: 无地址, 不可分配 */
+#define FCCF_ADDR_MAX      0xFFFEul    /* 可分配上限 */
+#define FCCF_ADDR_RESERVED 0xFFFFul    /* 保留: v0.1 广播值, 不再分配 */
+
+/* CRC 宽度: 由长度字段宽度决定 (len_size 编码 3 = 4 字节长度) */
+#define FCCF_CRC16_BYTES   2u
+#define FCCF_CRC32_BYTES   4u
 
 /* ---------------- 应答错误码 (数据域首字节) ----------------
  * 0x00 成功; 0x01-0x0F 传输/指令层; 0x10-0x1F 数据/参数层;

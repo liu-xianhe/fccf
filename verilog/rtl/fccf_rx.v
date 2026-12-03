@@ -1,7 +1,7 @@
 `timescale 1ns/1ps
 `include "fccf_defs.vh"
 
-// FCCF 帧解析器（可综合），行为与 C v0.4.2 的 rx_byte / fccf_feed / fccf_poll 对齐：
+// FCCF 帧解析器（可综合），行为与 C v0.5 的 rx_byte / fccf_feed / fccf_poll 对齐：
 //
 //   * 控制字节 0x00 是保留的无效帧：静默丢弃，不触发、不报错、不计数
 //   * require_crc：拒收控制字节不带 CRC 的候选帧
@@ -24,7 +24,7 @@ module fccf_rx #(
     // 静态配置（可直接绑常量）
     input  wire        cfg_require_crc,
     input  wire        cfg_addr_check,   // 1 = 过滤目标地址
-    input  wire [23:0] cfg_addr,
+    input  wire [15:0] cfg_addr,
     input  wire        cfg_resync_en,
 
     // 接收字节流
@@ -35,8 +35,8 @@ module fccf_rx #(
     // 帧描述（frame_valid 单拍脉冲，与数据流输出同拍开始）
     output reg         frame_valid,
     output reg  [31:0] frame_cmd,
-    output reg  [23:0] frame_dst,
-    output reg  [23:0] frame_src,
+    output reg  [15:0] frame_dst,
+    output reg  [15:0] frame_src,
     output reg         frame_echo,
     output reg         frame_has_cmd,
     output reg  [31:0] frame_len,
@@ -74,9 +74,9 @@ module fccf_rx #(
     reg [3:0]  st;
     reg [15:0] pos;                 // 已存入 frame_buf 的字节数
     reg [31:0] need, value, data_len, user_size, len_size;
-    reg [7:0]  ctrl, crc_lo;
+    reg [7:0]  ctrl;
     reg [31:0] f_cmd, f_len;
-    reg [23:0] f_dst, f_src;
+    reg [15:0] f_dst, f_src;
     reg [15:0] data_start;
     reg [31:0] idle_cnt;
 
@@ -91,20 +91,38 @@ module fccf_rx #(
     reg        out_started;
     reg [15:0] out_idx, out_end, out_base;
 
-    // CRC 累加器
+    // CRC 累加器：两个宽度同时算，按控制字节选其一比较
     reg        crc_en, crc_restart;
     reg [7:0]  crc_din;
-    wire [15:0] crc_val;
+    wire [15:0] crc16_val;
+    wire [31:0] crc32_val;
 
-    fccf_crc16_acc u_crc (
+    fccf_crc16_acc u_crc16 (
         .clk(clk), .rst_n(rst_n),
-        .en(crc_en), .restart(crc_restart), .din(crc_din), .crc(crc_val)
+        .en(crc_en), .restart(crc_restart), .din(crc_din), .crc(crc16_val)
+    );
+    fccf_crc32_acc u_crc32 (
+        .clk(clk), .rst_n(rst_n),
+        .en(crc_en), .restart(crc_restart), .din(crc_din), .crc(crc32_val)
     );
 
     function [31:0] width_bytes;
         input [1:0] c;
         begin
             width_bytes = (c == `FCCF_W_4) ? 32'd4 : {30'd0, c};
+        end
+    endfunction
+
+    // 帧尾校验宽度：长度字段 4 字节 -> CRC32，否则 CRC16；无校验位时为 0
+    function [31:0] crc_bytes_from_cb;
+        input [7:0] cb;
+        begin
+            if (!cb[6])
+                crc_bytes_from_cb = 32'd0;
+            else if (width_bytes(cb[1:0]) == 32'd4)
+                crc_bytes_from_cb = `FCCF_CRC32_BYTES;
+            else
+                crc_bytes_from_cb = `FCCF_CRC16_BYTES;
         end
     endfunction
 
@@ -130,7 +148,7 @@ module fccf_rx #(
         input [31:0] dlen;
         reg [31:0] tail, avail;
         begin
-            tail  = cb[6] ? 32'd2 : 32'd0;
+            tail  = crc_bytes_from_cb(cb);
             avail = RX_BUF_SIZE - p_after;
             if (dlen + tail > avail) begin
                 fail_pending = 1'b1;   // 声明长度/帧尾 CRC 放不下 -> 整帧作废
@@ -144,8 +162,8 @@ module fccf_rx #(
             end
             else if (cb[6]) begin
                 st     <= ST_CRC;
-                need   <= 32'd2;
-                crc_lo <= 8'h00;
+                need   <= crc_bytes_from_cb(cb);
+                value  <= 32'd0;
             end
             else
                 frame_done = 1'b1;
@@ -192,11 +210,11 @@ module fccf_rx #(
         begin
             if (cb[7]) begin
                 st    <= ST_SRC;
-                need  <= 32'd3;
+                need  <= `FCCF_ADDR_BYTES;
                 value <= 32'd0;
             end
             else begin
-                f_src <= 24'd0;
+                f_src <= 16'd0;
                 t_go_user(cb, p_after);
             end
         end
@@ -213,11 +231,10 @@ module fccf_rx #(
             user_size    <= 32'd0;
             len_size     <= 32'd0;
             ctrl         <= 8'h00;
-            crc_lo       <= 8'h00;
             f_cmd        <= 32'd0;
             f_len        <= 32'd0;
-            f_dst        <= 24'd0;
-            f_src        <= 24'd0;
+            f_dst        <= 16'd0;
+            f_src        <= 16'd0;
             data_start   <= 16'd0;
             idle_cnt     <= 32'd0;
             replay_active<= 1'b0;
@@ -230,8 +247,8 @@ module fccf_rx #(
             out_base     <= 16'd0;
             frame_valid  <= 1'b0;
             frame_cmd    <= 32'd0;
-            frame_dst    <= 24'd0;
-            frame_src    <= 24'd0;
+            frame_dst    <= 16'd0;
+            frame_src    <= 16'd0;
             frame_echo   <= 1'b0;
             frame_has_cmd<= 1'b0;
             frame_len    <= 32'd0;
@@ -312,10 +329,10 @@ module fccf_rx #(
                                     user_size <= 32'd0;
                                     len_size  <= 32'd0;
                                     ctrl      <= 8'h00;
-                                    crc_lo    <= 8'h00;
+                                    value     <= 32'd0;
                                     f_cmd     <= 32'd0;
-                                    f_dst     <= 24'd0;
-                                    f_src     <= 24'd0;
+                                    f_dst     <= 16'd0;
+                                    f_src     <= 16'd0;
                                     f_len     <= 32'd0;
                                     crc_en    <= 1'b0;
                                 end
@@ -330,12 +347,12 @@ module fccf_rx #(
                                     value     <= 32'd0;
                                     data_len  <= 32'd0;
                                     f_cmd     <= 32'd0;
-                                    f_dst     <= 24'd0;
-                                    f_src     <= 24'd0;
+                                    f_dst     <= 16'd0;
+                                    f_src     <= 16'd0;
                                     f_len     <= 32'd0;
                                     if (b[4]) begin
                                         st   <= ST_DST;
-                                        need <= 32'd3;
+                                        need <= `FCCF_ADDR_BYTES;
                                     end
                                     else
                                         t_go_src(b, scan_end);
@@ -343,10 +360,10 @@ module fccf_rx #(
                             end
 
                             ST_DST: begin
-                                wvalue = value | ({24'd0, b} << (8 * (32'd3 - need)));
+                                wvalue = value | ({24'd0, b} << (8 * (`FCCF_ADDR_BYTES - need)));
                                 value <= wvalue;
                                 if (need == 32'd1) begin
-                                    f_dst <= wvalue[23:0];
+                                    f_dst <= wvalue[15:0];
                                     t_go_src(ctrl, scan_end);
                                 end
                                 else
@@ -354,10 +371,10 @@ module fccf_rx #(
                             end
 
                             ST_SRC: begin
-                                wvalue = value | ({24'd0, b} << (8 * (32'd3 - need)));
+                                wvalue = value | ({24'd0, b} << (8 * (`FCCF_ADDR_BYTES - need)));
                                 value <= wvalue;
                                 if (need == 32'd1) begin
-                                    f_src <= wvalue[23:0];
+                                    f_src <= wvalue[15:0];
                                     t_go_user(ctrl, scan_end);
                                 end
                                 else
@@ -389,9 +406,9 @@ module fccf_rx #(
                             ST_DATA: begin
                                 if (need == 32'd1) begin
                                     if (ctrl[6]) begin
-                                        st     <= ST_CRC;
-                                        need   <= 32'd2;
-                                        crc_lo <= 8'h00;
+                                        st    <= ST_CRC;
+                                        need  <= crc_bytes_from_cb(ctrl);
+                                        value <= 32'd0;
                                     end
                                     else
                                         frame_done = 1'b1;
@@ -401,18 +418,23 @@ module fccf_rx #(
                             end
 
                             ST_CRC: begin
-                                if (need == 32'd2) begin
-                                    crc_lo <= b;          // 线上第一个 CRC 字节 = 低字节
-                                    need   <= 32'd1;
-                                end
-                                else begin
-                                    if ({b, crc_lo} == crc_val) // 小端重组: {高, 低}
+                                // 校验字段按小端逐字节累加到 value；CRC 本身不计入校验
+                                wvalue = value | ({24'd0, b} <<
+                                         (8 * (crc_bytes_from_cb(ctrl) - need)));
+                                value <= wvalue;
+                                if (need == 32'd1) begin
+                                    if ((crc_bytes_from_cb(ctrl) == `FCCF_CRC32_BYTES &&
+                                         crc32_val == wvalue) ||
+                                        (crc_bytes_from_cb(ctrl) != `FCCF_CRC32_BYTES &&
+                                         crc16_val == wvalue[15:0]))
                                         frame_done = 1'b1;
                                     else begin
                                         fail_pending = 1'b1;
                                         fail_is_over = 1'b0;
                                     end
                                 end
+                                else
+                                    need <= need - 32'd1;
                             end
 
                             default: begin

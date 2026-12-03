@@ -17,10 +17,10 @@ module fccf_tx (
     // 帧描述（req_valid && req_ready 时锁存）
     input  wire        req_valid,
     output wire        req_ready,
-    input  wire [23:0] req_dst,
-    input  wire [23:0] req_src,
-    input  wire        req_addr_en,      // 1 = 输出 3 字节目标地址
-    input  wire        req_with_src,     // 1 = 额外输出 3 字节源地址
+    input  wire [15:0] req_dst,
+    input  wire [15:0] req_src,
+    input  wire        req_addr_en,      // 1 = 输出 2 字节目标地址
+    input  wire        req_with_src,     // 1 = 额外输出 2 字节源地址
     input  wire [31:0] req_cmd,          // 0 = 无指令字段（裸数据帧）
     input  wire        req_echo,
     input  wire        req_crc_en,
@@ -50,25 +50,31 @@ module fccf_tx (
     reg [31:0] tx_cnt;
 
     // 锁存后的请求与派生的帧布局
-    reg [23:0] r_dst, r_src;
+    reg [15:0] r_dst, r_src;
     reg        r_addr_en, r_with_src, r_echo, r_crc_en, r_prefix_en;
     reg [7:0]  r_prefix;
     reg [31:0] r_cmd, r_ulen;
     reg [7:0]  r_ctrl;
+    reg [31:0] r_crc_bytes;       // 2 (CRC16) 或 4 (CRC32)
     reg [31:0] r_off_src, r_off_cmd, r_off_len, r_off_body, r_off_crc, r_frame_len;
 
     // CRC 累加器驱动（组合：与输出字节同拍送入，避免时序滞后一拍）
     wire        crc_en, crc_restart;
     wire [7:0]  crc_din;
-    wire [15:0] crc_val;
+    wire [15:0] crc16_val;
+    wire [31:0] crc32_val;
     wire        byte_taken = (state == S_SEND) && dout_valid && dout_ready;
     assign crc_en      = byte_taken && (tx_cnt < r_off_crc);
     assign crc_restart = byte_taken && (tx_cnt == 32'd0);
     assign crc_din     = cur_byte;
 
-    fccf_crc16_acc u_crc (
+    fccf_crc16_acc u_crc16 (
         .clk(clk), .rst_n(rst_n),
-        .en(crc_en), .restart(crc_restart), .din(crc_din), .crc(crc_val)
+        .en(crc_en), .restart(crc_restart), .din(crc_din), .crc(crc16_val)
+    );
+    fccf_crc32_acc u_crc32 (
+        .clk(clk), .rst_n(rst_n),
+        .en(crc_en), .restart(crc_restart), .din(crc_din), .crc(crc32_val)
     );
 
     // 值 -> 宽度编码；编码 3 表示 4 字节
@@ -125,10 +131,14 @@ module fccf_tx (
             cur_byte    = din;
             cur_is_data = 1'b1;
         end
-        else if (tx_cnt == r_off_crc)
-            cur_byte = crc_val[7:0];    // 协议：CRC 低字节先发（小端）
-        else
-            cur_byte = crc_val[15:8];
+        else if (tx_cnt < r_off_crc + r_crc_bytes) begin
+            idx = tx_cnt - r_off_crc;
+            // 协议：校验字段一律低字节先发（小端）
+            if (r_crc_bytes == `FCCF_CRC32_BYTES)
+                cur_byte = crc32_val[8*idx +: 8];
+            else
+                cur_byte = crc16_val[8*idx +: 8];
+        end
     end
 
     assign req_ready = (state == S_IDLE);
@@ -145,7 +155,7 @@ module fccf_tx (
     end
 
     // 锁存请求时用阻塞临时量一次算出整个帧布局
-    reg [31:0] ulen_t, us_t, ls_t;
+    reg [31:0] ulen_t, us_t, ls_t, crc_bytes_t;
     reg [1:0]  uc_t, lc_t;
     reg [7:0]  ctrl_t;
     reg [31:0] off_src_t, off_cmd_t, off_len_t, off_body_t, off_crc_t, frame_len_t;
@@ -155,8 +165,8 @@ module fccf_tx (
             state        <= S_IDLE;
             tx_cnt       <= 32'd0;
             done         <= 1'b0;
-            r_dst        <= 24'd0;
-            r_src        <= 24'd0;
+            r_dst        <= 16'd0;
+            r_src        <= 16'd0;
             r_addr_en    <= 1'b0;
             r_with_src   <= 1'b0;
             r_echo       <= 1'b0;
@@ -172,6 +182,7 @@ module fccf_tx (
             r_off_body   <= 32'd2;
             r_off_crc    <= 32'd2;
             r_frame_len  <= 32'd2;
+            r_crc_bytes  <= `FCCF_CRC16_BYTES;
         end
         else begin
             done        <= 1'b0;
@@ -192,12 +203,15 @@ module fccf_tx (
                         if (req_addr_en)    ctrl_t = ctrl_t | `FCCF_CTRL_ADDR_EN;
                         ctrl_t = ctrl_t | ({6'd0, uc_t} << 2) | {6'd0, lc_t};
 
-                        off_src_t   = 32'd2 + (req_addr_en  ? 32'd3 : 32'd0);
-                        off_cmd_t   = off_src_t + (req_with_src ? 32'd3 : 32'd0);
+                        // 长度字段 4 字节 -> CRC32（4 字节），否则 CRC16（2 字节）
+                        crc_bytes_t = (ls_t == 32'd4) ? `FCCF_CRC32_BYTES : `FCCF_CRC16_BYTES;
+
+                        off_src_t   = 32'd2 + (req_addr_en  ? `FCCF_ADDR_BYTES : 32'd0);
+                        off_cmd_t   = off_src_t + (req_with_src ? `FCCF_ADDR_BYTES : 32'd0);
                         off_len_t   = off_cmd_t + us_t;
                         off_body_t  = off_len_t + ls_t;
                         off_crc_t   = off_body_t + ulen_t;
-                        frame_len_t = off_crc_t + (req_crc_en ? 32'd2 : 32'd0);
+                        frame_len_t = off_crc_t + (req_crc_en ? crc_bytes_t : 32'd0);
 
                         r_dst        <= req_dst;
                         r_src        <= req_src;
@@ -216,6 +230,7 @@ module fccf_tx (
                         r_off_body   <= off_body_t;
                         r_off_crc    <= off_crc_t;
                         r_frame_len  <= frame_len_t;
+                        r_crc_bytes  <= crc_bytes_t;
                         tx_cnt       <= 32'd0;
                         state        <= S_SEND;
                     end

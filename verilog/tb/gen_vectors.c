@@ -11,7 +11,7 @@
 
 #include "fccf.h"
 
-static uint8_t tx[128], rx[128], out[512];
+static uint8_t tx[65552], rx[128], out[65552];
 static uint32_t out_len;
 
 static void fake_write(void *ctx, const uint8_t *data, uint32_t len)
@@ -63,13 +63,19 @@ int main(void)
     static const uint8_t raw[4] = {0x01, 0x02, 0x03, 0x04};
     static const uint8_t quad[4] = {0xDE, 0xAD, 0xBE, 0xEF};
     static const uint8_t busy[1] = {0x03};
+    static uint8_t big[65536];
+    uint32_t i;
+
+    for (i = 0; i < sizeof(big); i++)
+        big[i] = 0x5A;
 
     emit(1, 0, 0, 5, 1, 0, NULL, 0);              /* AF 24 05                     */
     emit(2, 0, 0, 5, 1, 0, ok, 1);                /* AF 25 05 01 00              */
     emit(3, 0, 0, 5, 1, 1, ok, 1);                /* AF 65 05 01 00 FF 45        */
     emit(4, 0, 0, 0, 0, 0, raw, 4);               /* AF 01 04 01 02 03 04        */
-    emit(5, 0xA5, 1, 5, 1, 0, NULL, 0);           /* AF B4 A5 00 00 01 00 00 05  */
+    emit(5, 0xA5, 1, 5, 1, 0, NULL, 0);           /* AF B4 A5 00 01 00 05         */
     emit(6, 0, 0, 5, 1, 0, quad, 4);              /* AF 25 05 04 DE AD BE EF     */
     emit(7, 0, 0, 0x5245, 0, 0, busy, 1);         /* AF 09 45 52 01 03           */
+    emit(8, 0, 0, 5, 0, 1, big, sizeof(big));     /* 4B 长度 + 4B CRC32           */
     return 0;
 }

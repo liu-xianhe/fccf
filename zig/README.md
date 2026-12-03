@@ -4,7 +4,7 @@ FCCF v0.4 的 Zig 实现，单文件、零依赖，只需要 Zig 标准库。
 
 | 文件 | 作用 |
 | --- | --- |
-| `fccf.zig` | 协议常量、`Config`、`Node`（编解码 + 节点逻辑）、`crc16`、`frameLen`，以及 36 条测试 |
+| `fccf.zig` | 协议常量、`Config`、`Node`（编解码 + 节点逻辑）、`crc16` / `crc32`、`frameLen`，以及 38 条测试 |
 
 没有 `build.zig`，直接 `@import` 源文件即可：
 
@@ -103,9 +103,9 @@ pub fn send() !void {
 
 ```zig
 pub const Config = struct {
-    addr: u32 = 0,              // 本机地址 1..0xFFFFFE, 0 = 不启用
+    addr: u32 = 0,              // 本机地址 1..0xFFFE, 0 = 不启用
     dst: u32 = 0,               // 默认对端地址
-    crc: bool = true,           // 帧尾 CRC16
+    crc: bool = true,           // len_size=4 用 CRC32，否则 CRC16
     echo: bool = true,          // 请求是否要求指令回显
     require_crc: bool = false,  // 严格模式: 只认带 CRC 的帧
     timeout: u32 = 10,          // 单轮超时 ms
@@ -145,7 +145,7 @@ pub const Config = struct {
 pub fn init(cfg: Config) Error!Node
 ```
 
-校验：`tx_buf.len < tx_min` 或 `rx_buf.len < rx_min` → `BadArg`；`addr > 0xFFFFFE` → `BadArg`；
+校验：`tx_buf.len < tx_min` 或 `rx_buf.len < rx_min` → `BadArg`；`addr > 0xFFFE` → `BadArg`；
 `write == null` → `NoWrite`。
 
 ### 接收处理绑定
@@ -259,7 +259,7 @@ fn onRxByte(b: u8) void {
 ```
 
 规则与编解码完全一致：多字节字段小端，`ctrl` 的宽度编码决定指令 / 长度字段的大小，
-`ctrl_addr_en` 与 `ctrl_m_s` 各加 3 字节地址，`ctrl_crc` 加 2 字节。
+`ctrl_addr_en` 与 `ctrl_m_s` 各加 2 字节地址，`ctrl_crc` 按长度字段宽度加 2 或 4 字节。
 
 长度域未收全时返回 `null`（算不出来），收全之后即使数据还没到，也能立刻给出目标长度——
 这正是「预分配 / 提前判断超长帧」需要的语义：
@@ -307,7 +307,7 @@ resp.code = fccf.Err.timeout;      // 0x05 主机本地: 重发用尽
 | `timeout_ms` / `retry_budget_ms` / `dedup_ms` | `10` / `50` / `60` |
 | `frame_idle_ms` / `resync_tries` | `100` / `4` |
 | `rx_min` / `tx_min` | `4` / `6` |
-| `addr_none` / `addr_max` / `addr_reserved` | `0` / `0xFFFFFE` / `0xFFFFFF` |
+| `addr_none` / `addr_max` / `addr_reserved` | `0` / `0xFFFE` / `0xFFFF` |
 | `cmd_slots` / `err_slots` / `err_any` | `12` / `6` / `0xFF` |
 
 ---

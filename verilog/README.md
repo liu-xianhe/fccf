@@ -1,7 +1,7 @@
 # FCCF Verilog IP 核
 
-可综合的纯 RTL 帧编解码 IP，实现 FCCF **v0.4.4 帧格式**（全字段小端）与 **v0.4.2 抗干扰行为**。
-与 [C](../c/README.md) / [Zig](../zig/README.md) / [Rust](../rust/README.md) 三套软件实现逐字节对齐，
+可综合的纯 RTL 帧编解码 IP，实现 FCCF **v0.5 帧格式**（2 字节地址 + 条件 CRC32 + 全字段小端）与 **v0.4.2 抗干扰行为**。
+与 [C](../c/README.md) / [Zig](../zig/README.md) / [Rust](../rust/README.md) / [Python](../python/README.md) 四套软件实现逐字节对齐，
 用于 FPGA / ASIC 侧直接接 UART、SPI 等裸字节流。
 
 > 范围说明：本 IP 只做**帧编码与帧解析**（含 CRC、长度预判、重同步、静默超时、统计）。
@@ -25,7 +25,7 @@ make -f verilog/Makefile all
 依赖：`iverilog` + `vvp`（仿真必需）、`zig cc`（生成 C 参考向量，本机无 gcc）。
 `gtkwave verilog/sim/fccf.vcd` 可看波形。
 
-当前结果：**43/43 断言通过**，C 与 RTL 的 7 组帧字节流 `diff` 完全一致。
+当前结果：**49/49 断言通过**，C 与 RTL 的 8 组帧字节流 `diff` 完全一致。
 
 ---
 
@@ -35,6 +35,7 @@ make -f verilog/Makefile all
 | --- | --- |
 | `rtl/fccf_defs.vh` | 控制位 / 错误码宏，与 `c/src/fccf_def.h` 逐位一致 |
 | `rtl/fccf_crc16.v` | CRC16-MODBUS 逐字节累加器（8 次 LFSR 展开成组合逻辑） |
+| `rtl/fccf_crc32_acc.v` | CRC32-ISO-HDLC 逐字节累加器（zlib 兼容） |
 | `rtl/fccf_tx.v` | 帧编码器：帧描述 + 数据流 → 字节流 |
 | `rtl/fccf_rx.v` | 帧解析器：字节流 → 帧描述 + 数据流 |
 | `rtl/fccf_top.v` | 顶层封装（RX + TX，共用 clk/rst_n，互不干扰） |
@@ -98,12 +99,12 @@ din_ready:  ‾‾‾‾‾‾‾‾‾‾‾‾‾\____/‾‾   (输出数据 
 | 信号 | 方向 | 位宽 | 说明 |
 | --- | --- | --- | --- |
 | `req_valid` / `req_ready` | in/out | 1 | 帧描述握手，`req_ready` 仅 IDLE 时为 1 |
-| `req_dst` / `req_src` | in | 24 | 目标 / 源地址（小端写出） |
-| `req_addr_en` | in | 1 | 输出 3 字节目标地址 |
-| `req_with_src` | in | 1 | 额外输出 3 字节源地址 |
+| `req_dst` / `req_src` | in | 16 | 目标 / 源地址（小端写出） |
+| `req_addr_en` | in | 1 | 输出 2 字节目标地址 |
+| `req_with_src` | in | 1 | 额外输出 2 字节源地址 |
 | `req_cmd` | in | 32 | 指令值，`0` = 无指令字段（裸数据帧） |
 | `req_echo` | in | 1 | 回显位，仅 `req_cmd != 0` 时生效 |
-| `req_crc_en` | in | 1 | 帧尾追加 2 字节 CRC |
+| `req_crc_en` | in | 1 | 帧尾加校验：4 字节长度字段用 4 字节 CRC32，否则 2 字节 CRC16 |
 | `req_prefix_en` / `req_prefix` | in | 1/8 | 数据域首字节插入错误码（用于组应答） |
 | `req_data_len` | in | 32 | 数据字节数（不含 prefix） |
 | `din` / `din_valid` / `din_ready` | in/out | 8/1/1 | 数据域输入流 |
@@ -118,23 +119,25 @@ din_ready:  ‾‾‾‾‾‾‾‾‾‾‾‾‾\____/‾‾   (输出数据 
 
 ## CRC 约定（容易踩坑）
 
-CRC16-MODBUS（poly `0xA001`，init `0xFFFF`），覆盖「除帧尾两字节外的全部字节」。
-`fccf_crc16_acc` 输出的是**标准 CRC 寄存器值**；协议所有多字节字段统一小端，
-帧尾按 `{crc[7:0], crc[15:8]}` 写出，即**低字节先发**，与 Modbus RTU 一致。
-C 的 `ModBusCRC16()` 也返回同一个标准值。
+校验宽度由**长度字段宽度**决定：`len_size=4` 时用 CRC32-ISO-HDLC（zlib 兼容，poly `0xEDB88320`，
+init/xorout `0xFFFFFFFF`），否则用 CRC16-MODBUS（poly `0xA001`，init `0xFFFF`）。
+两者都覆盖**校验字段之前的全部字节**，输出标准寄存器值，帧尾一律低字节先发。
+两个累加器（含 `fccf_crc32_acc`）都由控制字节的 `crc` 位使能，Rx/Tx 各算两路再按宽度选一路。
 
 | 帧内容 | 标准 CRC | 线上字节 | C 返回值 |
 | --- | --- | --- | --- |
 | `AF 65 05 01 00` | `0x45FF` | `FF 45` | `0x45FF` |
 | 5 × `0x00` | `0x0024` | `24 00` | `0x0024` |
 | `"123456789"` | `0x4B37` | `37 4B` | `0x4B37` |
+| CRC32：`"123456789"` | `0xCBF43926` | `26 39 F4 CB` | `0xCBF43926` |
+| CRC32：5 × `0x00` | `0xC622F71D` | `1D F7 22 C6` | `0xC622F71D` |
 
-v0.4.3 及以前帧尾是高字节先发（线上 `45 FF` / `00 24` / `4B 37`），v0.4.4 起改为小端；
-四套实现与全部测试向量已同步。**可以直接用 Modbus 调试工具核对本协议 CRC。**
+v0.4.3 及以前帧尾是高字节先发，v0.4.4 起改为小端；v0.5 起 4 字节长度字段改 CRC32。
+五套实现与全部测试向量已同步。CRC16 可直接用 Modbus 工具核对，CRC32 与 `zlib.crc32` 一致。
 
 ---
 
-## 与 C v0.4.4 的行为对照
+## 与 C v0.5 的行为对照
 
 | C 行为 | RTL 对应 |
 | --- | --- |
@@ -183,11 +186,11 @@ v0.4.3 及以前帧尾是高字节先发（线上 `45 FF` / `00 24` / `4B 37`）
 
 - **RX 向量（1–10）**：README 全部帧示例、CRC 对错、主从地址、裸数据、2 字节指令、`AF 00` 静默、一包两帧。
 - **抗干扰（11–19）**：严格模式、4 KB 伪随机噪声、超长声明不吞真帧、坏帧救真帧 / 关闭救帧、
-  半帧静默超时、地址过滤、12 字节缓冲下「帧尾 CRC 放不下」整帧作废。
-- **TX 向量（20–26）**：7 组请求编码，含自动宽度选择、prefix、地址、CRC。
+  半帧静默超时、地址过滤、11 字节缓冲下「帧尾 CRC 放不下」整帧作废。
+- **TX 向量（20–27）**：8 组请求编码，含自动宽度选择、prefix、地址、CRC16/CRC32（65536 字节数据触发 CRC32）。
 - **回环（27–28）**：TX 输出喂回 RX，验证裸数据帧与「数据域含 `AF`」仍解析为单帧。
 
-交叉验证：`tb/gen_vectors.c` 用 C 公开 API `fccf_send_cmd_data()` 编码同样 7 组请求，
+交叉验证：`tb/gen_vectors.c` 用 C 公开 API `fccf_send_cmd_data()` 编码同样 8 组请求，
 `run.sh` 把它的输出与 testbench dump 的 `sim/tx_vectors.log` 做 `diff -u`，结果必须完全一致。
 
 > 已知限制：RTL 尚未做综合 / 时序收敛 / 上板联调；`REPLAY` 扫描是 `RX_BUF_SIZE` 次比较的

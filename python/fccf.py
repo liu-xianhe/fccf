@@ -1,7 +1,8 @@
 """FCCF v0.4.4 协议的 Python 实现（仅依赖标准库）。
 
 与 C / Zig / Rust 版行为一致：可变长控制字节、3 字节地址、指令回显、
-CRC16-Modbus（全字段小端）、10 ms 单轮超时 / 50 ms 事务预算、从机去重、
+长度字段 4 字节时用 CRC32-ISO-HDLC（否则 CRC16-Modbus）、全字段小端、
+10 ms 单轮超时 / 50 ms 事务预算、从机去重、
 噪声防护与抗干扰统计。
 
 最小示例::
@@ -38,13 +39,13 @@ __all__ = [
     "TIMEOUT_MS", "RETRY_BUDGET_MS", "DEDUP_MS", "FRAME_IDLE_MS", "RESYNC_TRIES",
     "RX_MIN", "TX_MIN", "CMD_OK", "CMD_ER",
     "Status", "FccfError", "Config", "Frame", "Response", "Stats", "Node",
-    "crc16", "frame_len",
+    "crc16", "crc32", "frame_len",
 ]
 
 # ---------------- 协议常量 ----------------
 
 HEAD_FLAG = 0xAF
-ADDR_BYTES = 3
+ADDR_BYTES = 2
 
 CTRL_M_S = 0x80
 CTRL_CRC = 0x40
@@ -60,9 +61,12 @@ SIZE_1 = 1
 SIZE_2 = 2
 SIZE_4 = 3
 
-ADDR_NONE = 0x000000
-ADDR_MAX = 0xFFFFFE
-ADDR_RESERVED = 0xFFFFFF
+ADDR_NONE = 0x0000
+ADDR_MAX = 0xFFFE
+ADDR_RESERVED = 0xFFFF
+
+CRC16_BYTES = 2
+CRC32_BYTES = 4
 
 ERR_NONE = 0x00
 ERR_UNKNOWN_CMD = 0x01
@@ -131,6 +135,24 @@ def crc16(data: BytesLike) -> int:
     return crc & 0xFFFF
 
 
+def crc32(data: BytesLike) -> int:
+    """CRC-32/ISO-HDLC（zlib 兼容）：poly 0xEDB88320，init/xorout 0xFFFFFFFF。
+
+    "123456789" -> 0xCBF43926；帧尾由编码器按低字节先发写出。
+    """
+    crc = 0xFFFFFFFF
+    for b in _as_bytes(data):
+        crc ^= b
+        for _ in range(8):
+            crc = (crc >> 1) ^ (0xEDB88320 if crc & 1 else 0)
+    return crc ^ 0xFFFFFFFF
+
+
+def _crc_bytes(len_size: int) -> int:
+    """帧尾校验宽度：长度字段 4 字节 -> CRC32，否则 CRC16。"""
+    return CRC32_BYTES if len_size == 4 else CRC16_BYTES
+
+
 def _put_le(buf: bytearray, offset: int, value: int, nbytes: int) -> None:
     for j in range(nbytes):
         buf[offset + j] = (value >> (8 * j)) & 0xFF
@@ -182,7 +204,7 @@ def frame_len(data: BytesLike) -> int:
         return -1
     need += ls + ulen
     if cb & CTRL_CRC:
-        need += 2
+        need += _crc_bytes(ls)
     if need > 0x7FFFFFFF:
         return -1
     return need
@@ -412,7 +434,7 @@ class Node:
         ls = _width_bytes(lc)
         total = 2 + (ADDR_BYTES if addr_en else 0) + (ADDR_BYTES if with_src else 0) + us + ls + ulen
         if self.cfg.crc:
-            total += 2
+            total += _crc_bytes(ls)
         if total > self.cfg.tx_cap:
             return 0
 
@@ -450,8 +472,10 @@ class Node:
             p[i:i + len(data)] = data
             i += len(data)
         if self.cfg.crc:
-            _put_le(p, i, crc16(p[:i]), 2)
-            i += 2
+            # 覆盖范围：校验字段之前的全部字节
+            nb = _crc_bytes(ls)
+            _put_le(p, i, crc32(p[:i]) if ls == 4 else crc16(p[:i]), nb)
+            i += nb
         return i
 
     # ---------------- 发送 ----------------
@@ -521,16 +545,19 @@ class Node:
         self.ctrl = 0
         self.frame = Frame()
 
+    def _rx_crc_bytes(self) -> int:
+        return _crc_bytes(self.len_size) if self.ctrl & CTRL_CRC else 0
+
     def _go_crc(self) -> None:
         if self.ctrl & CTRL_CRC:
             self.st = "crc"
-            self.need = 2
+            self.need = self._rx_crc_bytes()
             self.value = 0
         else:
             self.st = "done"
 
     def _go_data(self) -> bool:
-        tail = 2 if self.ctrl & CTRL_CRC else 0
+        tail = self._rx_crc_bytes()
         room = self.cfg.rx_cap - self.pos if self.cfg.rx_cap > self.pos else 0
         self.frame.data = b""
         if room < tail or self.data_len > room - tail:
@@ -646,11 +673,14 @@ class Node:
                 self.frame.data = bytes(self.rx_buf[self.data_start:self.pos])
                 self._go_crc()
         elif self.st == "crc":
-            self.value |= b << (8 * (2 - self.need))
+            width = self._rx_crc_bytes()
+            self.value |= b << (8 * (width - self.need))
             self.need -= 1
             if self.need == 0:
-                calc = crc16(self.rx_buf[:self.pos - 2])
-                if calc != (self.value & 0xFFFF):
+                crc_len = self.pos - width  # 校验字段之前的所有字节
+                ok = (crc32(self.rx_buf[:crc_len]) == self.value if width == CRC32_BYTES
+                      else crc16(self.rx_buf[:crc_len]) == (self.value & 0xFFFF))
+                if not ok:
                     return _FAIL
                 self.st = "done"
 
@@ -752,8 +782,8 @@ class Node:
     def _handle_frame(self) -> None:
         f = self.frame
         addr_en = bool(self.ctrl & CTRL_ADDR_EN)
-        crc_len = self.pos - (2 if self.ctrl & CTRL_CRC else 0)
-        fp = crc16(self.rx_buf[:crc_len])
+        crc_len = self.pos - self._rx_crc_bytes()
+        fp = crc32(self.rx_buf[:crc_len])  # 去重指纹，与帧校验宽度无关
 
         if addr_en and f.dst != self.cfg.addr:
             return  # 不是发给本机的，静默丢弃

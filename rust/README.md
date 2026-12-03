@@ -4,7 +4,7 @@ FCCF v0.4 的 Rust 实现，单文件 crate、无外部依赖，需要 `std`（�
 
 | 文件 | 作用 |
 | --- | --- |
-| `src/lib.rs` | 协议常量、`Config`、`Node`、`crc16`，以及 34 条测试 + 1 条 doctest |
+| `src/lib.rs` | 协议常量、`Config`、`Node`、`crc16` / `crc32`，以及 36 条测试 + 1 条 doctest |
 | `Cargo.toml` | crate 定义（`name = "fccf"`, `edition = "2021"`） |
 
 作为依赖引入：
@@ -95,9 +95,9 @@ fn main() -> Result<(), Error> {
 
 | 字段 | 类型 | 默认 | 说明 |
 | --- | --- | --- | --- |
-| `addr` | `u32` | `0` | 本机地址 `1..=0xFFFFFE`；`0` = 不启用 |
+| `addr` | `u32` | `0` | 本机地址 `1..=0xFFFE`；`0` = 不启用 |
 | `dst` | `u32` | `0` | 默认对端；`send_*` 传 0 则用它 |
-| `crc` | `bool` | `true` | 帧尾是否带 CRC16 |
+| `crc` | `bool` | `true` | 带校验：`len_size=4` 用 CRC32，否则 CRC16 |
 | `echo` | `bool` | `true` | 请求是否要求指令回显 |
 | `require_crc` | `bool` | `false` | 只接受带 CRC 的帧；`crc = false` 时强制关闭 |
 | `timeout_ms` | `u32` | `10` | 单轮超时；0 取默认 |

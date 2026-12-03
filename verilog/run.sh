@@ -13,7 +13,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-RTL="verilog/rtl/fccf_crc16.v verilog/rtl/fccf_tx.v verilog/rtl/fccf_rx.v verilog/rtl/fccf_top.v"
+RTL="verilog/rtl/fccf_crc16.v verilog/rtl/fccf_crc32_acc.v verilog/rtl/fccf_tx.v verilog/rtl/fccf_rx.v verilog/rtl/fccf_top.v"
 TB="verilog/tb/tb_fccf.v"
 SIM="verilog/sim"
 
@@ -49,9 +49,12 @@ ZIG_GLOBAL_CACHE_DIR="$ROOT/.zigcache" zig cc -std=c99 -Wall -Wextra -I c/src \
 "$SIM/gen_vectors.exe" > "$SIM/ref_vectors.log"
 
 echo "==> [4/4] diff C 与 RTL 的字节流"
-echo "--- C reference ---"
-cat "$SIM/ref_vectors.log"
-echo "--- RTL output ---"
-cat "$SIM/tx_vectors.log"
-diff -u "$SIM/ref_vectors.log" "$SIM/tx_vectors.log"
+echo "--- vector summary ---"
+echo "C reference: $(wc -l < "$SIM/ref_vectors.log") vectors, $(wc -c < "$SIM/ref_vectors.log") bytes"
+echo "RTL output : $(wc -l < "$SIM/tx_vectors.log") vectors, $(wc -c < "$SIM/tx_vectors.log") bytes"
+if ! diff -q "$SIM/ref_vectors.log" "$SIM/tx_vectors.log" >/dev/null; then
+    diff -u "$SIM/ref_vectors.log" "$SIM/tx_vectors.log" | head -40 >&2
+    echo "diff FAILED" >&2
+    exit 1
+fi
 echo "OK: C and RTL byte streams are identical"

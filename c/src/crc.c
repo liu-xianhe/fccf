@@ -61,3 +61,20 @@ uint16_t ModBusCRC16(const uint8_t *data, uint32_t len)
     }
     return (uint16_t)(((uint16_t)lo << 8) | hi);
 }
+
+/* CRC-32/ISO-HDLC (zlib 兼容), 逐位反射实现, 不占 1 KB 表.
+ * poly 0xEDB88320, init 0xFFFFFFFF, xorout 0xFFFFFFFF.
+ * 覆盖范围与 CRC16 相同: 校验字段之前的全部字节。 */
+uint32_t Crc32ISOHDLC(const uint8_t *data, uint32_t len)
+{
+    uint32_t crc = 0xFFFFFFFFu;
+    uint32_t i;
+    int j;
+
+    for (i = 0; i < len; i++) {
+        crc ^= data[i];
+        for (j = 0; j < 8; j++)
+            crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
+    }
+    return crc ^ 0xFFFFFFFFu;
+}

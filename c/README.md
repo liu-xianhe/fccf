@@ -7,7 +7,7 @@ FCCF v0.4 的 C99 实现，零依赖，可用在任何有 C99 编译器的平台
 | `src/fccf.h` | 对外接口：配置、帧、绑定、发送与接收 |
 | `src/fccf.c` | 编码、解码状态机、节点逻辑（地址过滤、应答、去重、重发） |
 | `src/fccf_def.h` | 控制位、地址、错误码、超时常量（纯宏，无类型） |
-| `src/crc.h` / `src/crc.c` | CRC16-Modbus 查表实现 |
+| `src/crc.h` / `src/crc.c` | CRC16-Modbus 查表实现 + CRC32-ISO-HDLC |
 
 加入工程只需要编译 `fccf.c` 和 `crc.c` 两个文件：
 
@@ -128,9 +128,9 @@ void app_send_data(void)
 
 | 字段 | 类型 | 默认 | 说明 |
 | --- | --- | --- | --- |
-| `addr` | `uint32_t` | `0` | 本机地址 `1..0xFFFFFE`；`0` = 不启用地址 |
+| `addr` | `uint32_t` | `0` | 本机地址 `1..0xFFFE`；`0` = 不启用地址 |
 | `dst` | `uint32_t` | `0` | 默认对端地址；发送时 `dst` 传 0 则用它 |
-| `crc` | `bool` | `true` | 帧尾是否带 CRC16 |
+| `crc` | `bool` | `true` | 带校验：`len_size=4` 用 CRC32，否则 CRC16 |
 | `echo` | `bool` | `true` | 请求是否要求指令回显 |
 | `require_crc` | `bool` | `false` | 严格模式：只接受带 CRC 的帧；`crc = false` 时强制关闭 |
 | `timeout_ms` | `uint32_t` | `10` | 单轮超时；`0` 取默认 |
@@ -155,7 +155,7 @@ void app_send_data(void)
 fccf_status fccf_init(fccf *n, const fccf_config *cfg);
 ```
 
-`n`、`cfg`、`tx_buf`、`rx_buf` 任一为空返回 `FCCF_BAD_ARG`；`addr > 0xFFFFFE` 同样；
+`n`、`cfg`、`tx_buf`、`rx_buf` 任一为空返回 `FCCF_BAD_ARG`；`addr > 0xFFFE` 同样；
 缓冲小于 `FCCF_TX_MIN` / `FCCF_RX_MIN` 也返回 `FCCF_BAD_ARG`（不留下半初始化的实例）。
 会 `memset` 整个实例——**同时清空所有绑定**，可重复调用做复位（丢弃在途事务与半截帧）。
 
@@ -306,7 +306,7 @@ void fccf_abort(fccf *n);        /* 放弃在途事务, 不触发错误回调 */
 | `FCCF_HEAD_FLAG` | `0xAF` | 帧头 |
 | `FCCF_CTRL_M_S` / `FCCF_CTRL_CRC` / `FCCF_CTRL_ECHO` / `FCCF_CTRL_ADDR_EN` | bit7 / 6 / 5 / 4 | 控制字节标志位 |
 | `FCCF_USER_POS` / `FCCF_LEN_POS` | 2 / 0 | 指令宽度、长度宽度的位置 |
-| `FCCF_ADDR_BYTES` / `FCCF_ADDR_MAX` / `FCCF_ADDR_RESERVED` | 3 / `0xFFFFFE` / `0xFFFFFF` | 地址固定 3 字节小端 |
+| `FCCF_ADDR_BYTES` / `FCCF_ADDR_MAX` / `FCCF_ADDR_RESERVED` | 2 / `0xFFFE` / `0xFFFF` | 地址固定 2 字节小端 |
 | `FCCF_TIMEOUT_MS` / `FCCF_RETRY_BUDGET_MS` / `FCCF_RETRY_MAX` / `FCCF_DEDUP_MS` | 10 / 50 / 4 / 60 | 超时与去重 |
 | `FCCF_FRAME_IDLE_MS` / `FCCF_RESYNC_TRIES` / `FCCF_RX_MIN` / `FCCF_TX_MIN` | 100 / 4 / 4 / 6 | 抗干扰：半帧超时 / 重同步上限 / 缓冲下限 |
 | `FCCF_ERR_*` / `FCCF_ERR_ANY` | — | 应答错误码 / 错误兜底绑定 |

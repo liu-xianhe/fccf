@@ -38,9 +38,9 @@ typedef enum {
 typedef void (*fccf_write_fn)(void *ctx, const uint8_t *data, uint32_t len);
 
 typedef struct {
-    uint32_t addr; /* 本机地址 1..0xFFFFFE, 0 = 不启用地址 */
+    uint32_t addr; /* 本机地址 1..0xFFFE, 0 = 不启用地址 */
     uint32_t dst;  /* 默认对端地址, 0 = 不启用地址 */
-    bool crc;      /* 是否带 CRC16-Modbus */
+    bool crc;      /* 带校验: len_size=4 用 CRC32-ISO-HDLC, 否则 CRC16-Modbus */
     bool echo;     /* 请求是否要求指令回显 */
     bool require_crc; /* 严格模式: 只接受控制字节带 CRC 的帧(需 crc=true) */
     uint32_t timeout_ms;      /* 单轮超时, 默认 FCCF_TIMEOUT_MS */
@@ -138,7 +138,7 @@ typedef struct fccf {
 
     /* 重发去重 */
     bool dup_valid;
-    uint16_t dup_crc;
+    uint32_t dup_crc;
     uint32_t dup_tick;
     uint32_t dup_len;
 
@@ -196,7 +196,8 @@ fccf_status fccf_send_cmd_data(fccf *n, uint32_t dst, uint32_t cmd, const void *
  *
  * 纯函数, 不依赖 fccf 实例、不读也不改解析状态, 适合在串口中断里
  * 判断"这帧收完没有", 或提前拒绝超长帧。规则与编解码完全一致:
- * 多字节字段小端, ctrl 的宽度编码决定指令 / 长度字段大小。
+ * 多字节字段小端, ctrl 的宽度编码决定指令 / 长度字段大小;
+ * 帧尾校验宽度由长度字段决定: 4 字节长度 -> 4 字节 CRC32, 否则 2 字节 CRC16。
  * 注意: 不做 CRC 校验, 也不判断是否发给本机。
  */
 int fccf_frame_len(const uint8_t *data, uint32_t len);

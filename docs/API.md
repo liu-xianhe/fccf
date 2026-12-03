@@ -1,6 +1,6 @@
 # FCCF API 参考
 
-对应协议 **v0.4.4**（全字段小端）、软件接口 **v0.4.2**，实现见 `c/src/fccf.h`、`zig/fccf.zig`、
+对应协议 **v0.5**（2 字节地址 + 条件 CRC32 + 全字段小端）、软件接口 **v0.4.2**，实现见 `c/src/fccf.h`、`zig/fccf.zig`、
 `rust/src/lib.rs`、`python/fccf.py`。
 四套软件实现语义一致，编码结果逐字节相同，可按项目语言任选其一。
 **Verilog IP 核**（[verilog/README.md](../verilog/README.md)）只做帧编解码，不含事务层，接口是 `valid/ready` 字节流。
@@ -58,9 +58,9 @@
 
 | 概念 | C 字段 | Zig 字段 | Rust 字段 | 默认 | 说明 |
 | --- | --- | --- | --- | --- | --- |
-| 本机地址 | `addr` | `addr` | `addr` | `0` | `1..0xFFFFFE`；`0` = 不启用地址 |
+| 本机地址 | `addr` | `addr` | `addr` | `0` | `1..0xFFFE`；`0` = 不启用地址 |
 | 默认对端 | `dst` | `dst` | `dst` | `0` | 发送时 `dst` 传 0 则用此值 |
-| 校验开关 | `crc` | `crc` | `crc` | `true` | 是否带 CRC16 |
+| 校验开关 | `crc` | `crc` | `crc` | `true` | 带校验；`len_size=4` 用 CRC32，否则 CRC16 |
 | 回显开关 | `echo` | `echo` | `echo` | `true` | 请求是否要求指令回显 |
 | 严格模式 | `require_crc` | `require_crc` | `require_crc` | `false` | 只接受带 CRC 的帧；`crc = false` 时强制关闭 |
 | 单轮超时 | `timeout_ms` | `timeout` | `timeout_ms` | 10 | 单位 ms，`0` 取默认 |
@@ -122,7 +122,7 @@ Rust 的绑定表是 `Vec`，不会因条数返回 `NoSpace`（只用于缓冲�
 | --- | --- |
 | `n` 或 `cfg` 为 NULL | `FCCF_BAD_ARG` |
 | `tx_buf` / `rx_buf` 为空或容量为 0 | `FCCF_BAD_ARG` |
-| `addr > 0xFFFFFE` | `FCCF_BAD_ARG` |
+| `addr > 0xFFFE` | `FCCF_BAD_ARG` |
 | `timeout_ms` / `retry_budget_ms` 为 0 | 自动填默认值 |
 | `retry_budget_ms < timeout_ms` | 抬到 `timeout_ms` |
 
@@ -206,7 +206,7 @@ fccf_status fccf_send_data    (fccf *n, uint32_t dst, const void *data, uint32_t
 | | `0x100..0xFFFF` | 2 字节 |
 | | 更大 | 4 字节 |
 | 地址 | `dst`（或 `cfg.dst`）为 0 | 不出现 |
-| | 否则 | 3 字节；本机 `addr != 0` 时再加 3 字节源地址 |
+| | 否则 | 2 字节；本机 `addr != 0` 时再加 2 字节源地址 |
 
 行为：
 
@@ -472,6 +472,7 @@ pub const ErrorFn= *const fn (n: *Node, code: u8, user: ?*anyopaque) void;
 | --- | --- |
 | `frameLen(bytes: []const u8) ?usize` | 按已收到的前缀推算整帧长度；信息不足 / 帧头不对 / 字段非法返回 `null` |
 | `crc16(data: []const u8) u16` | CRC16-Modbus，返回标准 CRC 寄存器值；线上按小端写出 |
+| `crc32(data: []const u8) u32` | CRC32-ISO-HDLC（zlib 兼容），`len_size=4` 时使用 |
 
 `frameLen` 是纯函数，不读也不改 `Node` 的解析状态，用于 USART 中断里判断"这帧收完了没有"：
 
@@ -621,7 +622,7 @@ pub struct Config<'a> {
 Rust 的闭包拿不到 `&mut Node`，天然不会重入 `feed` / `poll`，无需额外保护。
 
 顶层函数（不在 `Node` 上）：`frame_len(bytes) -> Option<usize>` 按前缀推算整帧长度，
-`None` 表示信息不足或非法；`crc16(data) -> u16`。
+`None` 表示信息不足或非法；`crc16(data) -> u16` 与 `crc32(data) -> u32` 分别计算两种校验。
 
 闭包类型（`a` 是 `Node` 的生命周期参数）：
 
@@ -734,7 +735,7 @@ fn main() -> Result<(), Error> {
 `Status`：`OK=0`、`BAD_ARG=-1`、`NO_SPACE=-2`、`TX_BUSY=-3`、`NO_WRITE=-4`。
 上下文由闭包捕获（与 Rust 一致），不需要 `user` 指针；同号重复绑定覆盖；绑定表用 `dict`，无槽位上限。
 
-顶层函数：`crc16(data) -> int` 返回标准 CRC 寄存器值（线上小端写出）；
+顶层函数：`crc16(data) -> int` / `crc32(data) -> int` 返回标准 CRC 寄存器值（线上小端写出）；
 `frame_len(data) -> int` 按前缀推算整帧长度，信息不足 / 非法返回 `-1`。
 
 ### 7.3 示例
@@ -774,7 +775,7 @@ assert sent[0].hex(" ").upper() == "AF 25 05 01 00"
 | 喂字节 | `fccf_feed` | `feed` / `feedByte` | `feed` / `feed_byte` | `feed` |
 | 周期驱动 | `fccf_poll` | `poll` | `poll` | `poll` |
 | 事务状态 | `fccf_busy` / `fccf_abort` | `busy` / `abort` | `busy` / `abort` | `busy` / `abort` |
-| CRC 计算 | `ModBusCRC16` | `crc16` | `crc16` | `crc16` |
+| CRC 计算 | `ModBusCRC16` / `Crc32ISOHDLC` | `crc16` / `crc32` | `crc16` / `crc32` | `crc16` / `crc32` |
 | 帧长预判 | `fccf_frame_len` | `frameLen` | `frame_len` | `frame_len` |
 | 抗干扰统计 | `fccf_stats_get` | `stats` | `stats` | `stats` |
 | 严格模式字段 | `require_crc` | `require_crc` | `require_crc` | `require_crc` |

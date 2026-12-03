@@ -1,7 +1,8 @@
 //! FCCF v0.4 协议实现（Zig）
 //!
-//! 与 C 版 (c/src/fccf.c) 行为一致：可变长控制字节、3 字节地址、指令回显、
-//! CRC16-Modbus、10 ms 单轮超时 / 50 ms 事务预算、从机去重。
+//! 与 C 版 (c/src/fccf.c) 行为一致：可变长控制字节、2 字节地址、指令回显、
+//! 长度字段 4 字节时用 CRC32-ISO-HDLC（否则 CRC16-Modbus）、
+//! 10 ms 单轮超时 / 50 ms 事务预算、从机去重。
 //!
 //! 接收处理按指令号绑定，每条绑定自带上下文指针：
 //!     var node = try fccf.Node.init(.{ .addr = 1, .tx_buf = &tx, .rx_buf = &rx, .write = send });
@@ -19,7 +20,7 @@ const std = @import("std");
 // ---------------- 协议常量 ----------------
 
 pub const head_flag: u8 = 0xAF;
-pub const addr_bytes: u32 = 3;
+pub const addr_bytes: u32 = 2;
 
 pub const ctrl_m_s: u8 = 0x80;
 pub const ctrl_crc: u8 = 0x40;
@@ -38,9 +39,13 @@ pub const resync_tries: u32 = 4;
 pub const rx_min: usize = 4;
 pub const tx_min: usize = 6;
 
-pub const addr_none: u32 = 0x000000;
-pub const addr_max: u32 = 0xFFFFFE;
-pub const addr_reserved: u32 = 0xFFFFFF;
+pub const addr_none: u32 = 0x0000;
+pub const addr_max: u32 = 0xFFFE;
+pub const addr_reserved: u32 = 0xFFFF;
+
+/// 帧尾校验宽度：长度字段 4 字节 -> 4 字节 CRC32，否则 2 字节 CRC16
+pub const crc16_bytes: u32 = 2;
+pub const crc32_bytes: u32 = 4;
 
 /// 绑定表容量（编译期固定，无动态分配）
 pub const cmd_slots: usize = 12;
@@ -186,6 +191,29 @@ pub fn crc16(data: []const u8) u16 {
     return crc;
 }
 
+/// CRC-32/ISO-HDLC（zlib 兼容）：poly 0xEDB88320（反射），init/xorout 0xFFFFFFFF。
+/// 与 C 版 Crc32ISOHDLC 一致："123456789" -> 0xCBF43926。
+pub fn crc32(data: []const u8) u32 {
+    var crc: u32 = 0xFFFFFFFF;
+    for (data) |b| {
+        crc ^= b;
+        var i: u4 = 0;
+        while (i < 8) : (i += 1) {
+            const mask: u32 = if (crc & 1 != 0) 0xEDB88320 else 0;
+            crc = (crc >> 1) ^ mask;
+        }
+    }
+    return crc ^ 0xFFFFFFFF;
+}
+
+fn crcBytes(len_size: u32) u32 {
+    return if (len_size == 4) crc32_bytes else crc16_bytes;
+}
+
+fn rxCrcBytes(self: *const Node) u32 {
+    return if (self.ctrl & ctrl_crc != 0) crcBytes(self.len_size) else 0;
+}
+
 /// 已收到 `bytes` 这个前缀时，整帧一共该有多少字节（含帧头与 CRC）。
 /// 信息还不够（长度域都没收全）、帧头不对、或字段非法时返回 null。
 ///
@@ -207,7 +235,7 @@ pub fn frameLen(bytes: []const u8) ?usize {
     }
     // 长度域最大 4 字节, 32 位平台上 need + ls + ulen 可能溢出 -> 视为非法
     need = std.math.add(usize, need + ls, ulen) catch return null;
-    if (cb & ctrl_crc != 0) need += 2;
+    if (cb & ctrl_crc != 0) need += @as(usize, crcBytes(@intCast(ls)));
     // 与 C 版 int 返回值对齐: 超过 int32 可表达的帧视为非法
     if (need > 0x7FFFFFFF) return null;
     return need;
@@ -271,7 +299,7 @@ pub const Node = struct {
     pend_dst: u32 = 0,
 
     dup_valid: bool = false,
-    dup_crc: u16 = 0,
+    dup_crc: u32 = 0,
     dup_tick: u32 = 0,
     dup_len: u32 = 0,
 
@@ -402,7 +430,7 @@ pub const Node = struct {
         const ls = widthBytes(lc);
         const total: u32 = 2 + @as(u32, if (addr_en) addr_bytes else 0) +
             @as(u32, if (with_src) addr_bytes else 0) + us + ls + ulen +
-            @as(u32, if (self.cfg.crc) 2 else 0);
+            @as(u32, if (self.cfg.crc) crcBytes(ls) else 0);
 
         if (total > self.cfg.tx_buf.len) return Error.NoSpace;
 
@@ -445,8 +473,14 @@ pub const Node = struct {
             i += @intCast(data.len);
         }
         if (self.cfg.crc) {
-            putLe(p[i..], crc16(p[0..i]), 2);
-            i += 2;
+            // 覆盖范围：校验字段之前的全部字节
+            if (ls == 4) {
+                putLe(p[i..], crc32(p[0..i]), crc32_bytes);
+                i += crc32_bytes;
+            } else {
+                putLe(p[i..], crc16(p[0..i]), crc16_bytes);
+                i += crc16_bytes;
+            }
         }
         return i;
     }
@@ -467,7 +501,7 @@ pub const Node = struct {
     fn goCrc(self: *Node) void {
         if (self.ctrl & ctrl_crc != 0) {
             self.st = .crc;
-            self.need = 2;
+            self.need = rxCrcBytes(self);
             self.value = 0;
         } else {
             self.st = .done;
@@ -478,7 +512,7 @@ pub const Node = struct {
     /// 这是"不被噪声吞掉真帧"的关键：噪声的 ctrl 常把长度域解释成一个很大的数，
     /// 若无条件等齐，后面的合法帧会全被吃进这个假帧里。
     fn goData(self: *Node) bool {
-        const tail: u32 = if (self.ctrl & ctrl_crc != 0) 2 else 0;
+        const tail: u32 = rxCrcBytes(self);
         const cap: u32 = @intCast(self.cfg.rx_buf.len);
         const room: u32 = if (cap > self.pos) cap - self.pos else 0;
 
@@ -625,11 +659,16 @@ pub const Node = struct {
                 }
             },
             .crc => {
-                self.value |= @as(u32, b) << @as(u5, @intCast(8 * (2 - self.need)));
+                const width = rxCrcBytes(self);
+                self.value |= @as(u32, b) << @as(u5, @intCast(8 * (width - self.need)));
                 self.need -= 1;
                 if (self.need == 0) {
-                    const calc = crc16(self.cfg.rx_buf[0 .. self.pos - 2]);
-                    if (calc != @as(u16, @truncate(self.value))) return .fail;
+                    const crc_len: u32 = self.pos - width; // 校验字段之前的所有字节
+                    const ok = if (width == crc32_bytes)
+                        crc32(self.cfg.rx_buf[0..crc_len]) == self.value
+                    else
+                        crc16(self.cfg.rx_buf[0..crc_len]) == @as(u16, @truncate(self.value));
+                    if (!ok) return .fail;
                     self.st = .done;
                 }
             },
@@ -809,8 +848,8 @@ pub const Node = struct {
     fn handleFrame(self: *Node) void {
         var f = self.frame;
         const addr_en = self.ctrl & ctrl_addr_en != 0;
-        const crc_len: u32 = self.pos - @as(u32, if (self.ctrl & ctrl_crc != 0) 2 else 0);
-        const fp = crc16(self.cfg.rx_buf[0..crc_len]);
+        const crc_len: u32 = self.pos - rxCrcBytes(self);
+        const fp = crc32(self.cfg.rx_buf[0..crc_len]); // 去重指纹，与帧校验宽度无关
 
         if (addr_en and f.dst != self.cfg.addr) return;
 
@@ -1004,6 +1043,15 @@ var tx_buf: [64]u8 = undefined;
 var rx_buf: [64]u8 = undefined;
 var dup_buf: [64]u8 = undefined;
 
+// CRC32 用例：长度字段 4 字节需要 > 65535 字节数据
+var big_tx: [65536 + 32]u8 = undefined;
+var big_rx: [65536 + 32]u8 = undefined;
+var big_src: [65536]u8 = undefined;
+var big_out_len: usize = 0;
+fn bigWrite(_: ?*anyopaque, data: []const u8) void {
+    big_out_len = data.len;
+}
+
 fn makeNode(addr: u32, crc: bool, echo: bool, dedup: bool) !Node {
     return Node.init(.{
         .addr = addr,
@@ -1084,9 +1132,9 @@ test "编码: 点对点回显" {
 
 test "编码: 主从地址" {
     Capture.clear();
-    var n = try makeNode(0x000001, false, true, false);
+    var n = try makeNode(0x0001, false, true, false);
     try n.sendCmd(0xA5, 5);
-    try expectFrame(Capture.slice(), "AF B4 A5 00 00 01 00 00 05");
+    try expectFrame(Capture.slice(), "AF B4 A5 00 01 00 05");
 }
 
 test "编码: 指令 + 数据 + 校验" {
@@ -1287,6 +1335,56 @@ test "绑定: 表满返回 NoSpace" {
     try testing.expectError(Error.NoSpace, n.bindCmd(200, onCmd, null));
 }
 
+test "CRC32: 标准向量" {
+    try testing.expectEqual(@as(u32, 0xCBF43926), crc32("123456789"));
+    try testing.expectEqual(@as(u32, 0xC622F71D), crc32(&[_]u8{ 0, 0, 0, 0, 0 }));
+    try testing.expectEqual(@as(u32, 0x00000000), crc32(&[_]u8{}));
+}
+
+test "CRC32: len_size=4 时编码/帧长/解码/坏校验" {
+    const pre: usize = 2 + 1 + 4 + 65536; // 帧头+控制字 + 指令 + 4B 长度 + 数据
+    const total: usize = pre + 4;
+    @memset(&big_src, 0x5A);
+    big_out_len = 0;
+
+    var n = try Node.init(.{
+        .crc = true,
+        .echo = false,
+        .tx_buf = &big_tx,
+        .rx_buf = &big_rx,
+        .write = bigWrite,
+    });
+    try n.sendCmdData(0, 5, &big_src);
+    try testing.expectEqual(total, big_out_len);
+    try testing.expectEqual(@as(u8, 0x47), big_tx[1]); // CRC + 1B 指令 + 4B 长度
+    try testing.expectEqual(@as(u8, 0x05), big_tx[2]);
+    try testing.expectEqual(@as(u8, 0x01), big_tx[5]); // 65536 = 00 00 01 00
+    try testing.expectEqual(@as(u32, 0xB8B5E6CC), crc32(big_tx[0..pre]));
+    try testing.expectEqual(@as(u8, 0xCC), big_tx[pre]); // 小端低字节先发
+    try testing.expectEqual(@as(u8, 0xB8), big_tx[pre + 3]);
+    try testing.expectEqual(@as(?usize, total), frameLen(big_tx[0..7]));
+    try testing.expectEqual(@as(?usize, total), frameLen(big_tx[0..total]));
+
+    var rx = try Node.init(.{
+        .crc = true,
+        .echo = false,
+        .tx_buf = &tx_buf,
+        .rx_buf = &big_rx,
+        .write = Capture.write,
+    });
+    Capture.clear();
+    try rx.bindCmdData(5, onCmd, null);
+    g_cmd_cnt = 0;
+    _ = rx.feed(big_tx[0..total]);
+    try testing.expectEqual(@as(u32, 1), g_cmd_cnt);
+    try testing.expectEqual(@as(u32, 65536), g_len);
+
+    big_tx[pre] ^= 1;
+    g_cmd_cnt = 0;
+    _ = rx.feed(big_tx[0..total]);
+    try testing.expectEqual(@as(u32, 0), g_cmd_cnt);
+}
+
 // ---- frameLen: 纯函数, 与编解码规则一致 ----
 
 test "frameLen: 各档帧长度" {
@@ -1296,10 +1394,10 @@ test "frameLen: 各档帧长度" {
     try testing.expectEqual(@as(?usize, 5), frameLen(&[_]u8{ 0xAF, 0x25, 0x05, 0x01, 0x00 }));
     // 带 CRC: AF 65 05 01 00 + 2
     try testing.expectEqual(@as(?usize, 7), frameLen(&[_]u8{ 0xAF, 0x65, 0x05, 0x01, 0x00, 0xFF, 0x45 }));
-    // 主从地址: 2 + 3 + 3 + 1
+    // 主从地址: 2 + 2 + 2 + 1
     try testing.expectEqual(
-        @as(?usize, 9),
-        frameLen(&[_]u8{ 0xAF, 0xB4, 0xA5, 0x00, 0x00, 0x01, 0x00, 0x00, 0x05 }),
+        @as(?usize, 7),
+        frameLen(&[_]u8{ 0xAF, 0xB4, 0xA5, 0x00, 0x01, 0x00, 0x05 }),
     );
     // 裸数据帧: 2 + 1 长度 + 4 数据
     try testing.expectEqual(
@@ -1573,7 +1671,7 @@ test "resync_tries = 0 关闭救帧" {
 
 test "字段收齐但帧尾 CRC 放不下: 整帧作废, 不做越界移位" {
     Capture.clear();
-    var small: [12]u8 = undefined;
+    var small: [11]u8 = undefined;
     var n = try Node.init(.{
         .crc = true,
         .echo = true,
@@ -1584,8 +1682,8 @@ test "字段收齐但帧尾 CRC 放不下: 整帧作废, 不做越界移位" {
     try n.bindCmd(5, onCmd, null);
     g_cmd_cnt = 0;
 
-    // 1+1+3+3+4 = 12 字节刚好填满缓冲, 但 CRC 没地方放
-    const bad = [_]u8{ 0xAF, 0xDC, 1, 1, 1, 1, 1, 1, 5, 0, 0, 0, 0xAF, 0x24, 0x05 };
+    // 1+1+2+2+4 = 10 字节头部, 11 字节缓冲放不下 2 字节 CRC
+    const bad = [_]u8{ 0xAF, 0xDC, 1, 1, 1, 1, 5, 0, 0, 0, 0, 0, 0xAF, 0x24, 0x05 };
     try testing.expectEqual(@as(u32, 1), n.feed(&bad)); // 残帧丢弃, 真帧照收
     try testing.expectEqual(@as(u32, 1), g_cmd_cnt);
     const st = n.stats();

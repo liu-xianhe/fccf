@@ -12,6 +12,11 @@ extern "C" {
  * 与 Modbus RTU 的发送顺序一致, 详见 crc.c 文件头。 */
 uint16_t ModBusCRC16(const uint8_t *data, uint32_t len);
 
+/* CRC-32/ISO-HDLC: poly 0xEDB88320 (反射), init/xorout 0xFFFFFFFF.
+ * 与 zlib.crc32 一致: "123456789" -> 0xCBF43926。
+ * 返回标准寄存器值; 编码处按低字节先写, 线上为小端(低字节先发)。 */
+uint32_t Crc32ISOHDLC(const uint8_t *data, uint32_t len);
+
 #ifdef __cplusplus
 }
 #endif

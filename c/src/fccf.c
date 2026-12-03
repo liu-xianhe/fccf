@@ -45,6 +45,19 @@ static uint32_t width_bytes(uint32_t code)
     return code == FCCF_SIZE_4 ? 4u : code;
 }
 
+/* 帧尾校验宽度: 长度字段 4 字节 -> 4 字节 CRC32, 否则 2 字节 CRC16.
+ * 入参是长度字段的实际字节数(0/1/2/4), 不是宽度编码。 */
+static uint32_t crc_bytes(uint32_t len_size)
+{
+    return len_size == 4u ? FCCF_CRC32_BYTES : FCCF_CRC16_BYTES;
+}
+
+/* 当前接收帧期望的校验字节数(0 = 无校验) */
+static uint32_t rx_crc_bytes(const fccf *n)
+{
+    return (n->ctrl & FCCF_CTRL_CRC) ? crc_bytes(n->len_size) : 0u;
+}
+
 /* ---------------- 帧长预判 ---------------- */
 
 int fccf_frame_len(const uint8_t *data, uint32_t len)
@@ -79,7 +92,7 @@ int fccf_frame_len(const uint8_t *data, uint32_t len)
     need += ls + ulen;
 
     if (cb & FCCF_CTRL_CRC)
-        need += 2u;
+        need += crc_bytes(ls);
 
     if (need > 0x7FFFFFFFu) /* 超出 int 可表达范围, 视为非法 */
         return -1;
@@ -100,8 +113,9 @@ static uint32_t fccf_encode(fccf *n, bool addr_en, bool with_src,
     uint32_t lc = width_code(ulen);
     uint32_t us = width_bytes(uc);
     uint32_t ls = width_bytes(lc);
-    uint32_t total = 2u + (addr_en ? 3u : 0u) + (with_src ? 3u : 0u) + us + ls + ulen +
-                     (n->cfg.crc ? 2u : 0u);
+    uint32_t total = 2u + (addr_en ? FCCF_ADDR_BYTES : 0u) +
+                     (with_src ? FCCF_ADDR_BYTES : 0u) + us + ls + ulen +
+                     (n->cfg.crc ? crc_bytes(ls) : 0u);
     uint32_t i = 0;
     uint8_t ctrl = 0;
 
@@ -144,8 +158,14 @@ static uint32_t fccf_encode(fccf *n, bool addr_en, bool with_src,
         i += len;
     }
     if (n->cfg.crc) {
-        put_le(&p[i], ModBusCRC16(p, i), 2);
-        i += 2;
+        /* 覆盖范围: 校验字段之前的全部字节(帧头、控制字、地址、指令、长度、数据) */
+        if (ls == 4u) {
+            put_le(&p[i], Crc32ISOHDLC(p, i), FCCF_CRC32_BYTES);
+            i += FCCF_CRC32_BYTES;
+        } else {
+            put_le(&p[i], ModBusCRC16(p, i), FCCF_CRC16_BYTES);
+            i += FCCF_CRC16_BYTES;
+        }
     }
     return i;
 }
@@ -170,7 +190,7 @@ static void go_crc(fccf *n)
 {
     if (n->ctrl & FCCF_CTRL_CRC) {
         n->st = ST_CRC;
-        n->need = 2;
+        n->need = rx_crc_bytes(n);
         n->value = 0;
     } else {
         n->st = ST_DONE;
@@ -182,7 +202,7 @@ static void go_crc(fccf *n)
  * 一个很大的数, 若无条件等齐, 后面的合法帧会全部被吃进这个假帧里. */
 static bool go_data(fccf *n)
 {
-    uint32_t tail = (n->ctrl & FCCF_CTRL_CRC) ? 2u : 0u;
+    uint32_t tail = rx_crc_bytes(n);
     uint32_t room = (n->cfg.rx_cap > n->pos) ? n->cfg.rx_cap - n->pos : 0u;
 
     n->frame.len = n->data_len;
@@ -343,15 +363,20 @@ static int rx_byte(fccf *n, uint8_t b)
             go_crc(n);
         break;
 
-    case ST_CRC:
-        n->value |= (uint32_t)b << (8u * (2u - n->need));
+    case ST_CRC: {
+        uint32_t width = rx_crc_bytes(n);
+        n->value |= (uint32_t)b << (8u * (width - n->need));
         if (--n->need == 0) {
-            uint16_t calc = ModBusCRC16(n->cfg.rx_buf, n->pos - 2u);
-            if (calc != (uint16_t)n->value)
+            uint32_t crc_len = n->pos - width; /* 校验字段之前的所有字节 */
+            bool ok = (width == FCCF_CRC32_BYTES)
+                        ? (Crc32ISOHDLC(n->cfg.rx_buf, crc_len) == n->value)
+                        : (ModBusCRC16(n->cfg.rx_buf, crc_len) == (uint16_t)n->value);
+            if (!ok)
                 return -1;
             n->st = ST_DONE;
         }
         break;
+    }
 
     default:
         break;
@@ -538,8 +563,8 @@ static void handle_frame(fccf *n)
 {
     fccf_frame f = n->frame;
     bool addr_en = (n->ctrl & FCCF_CTRL_ADDR_EN) != 0;
-    uint32_t crc_len = n->pos - ((n->ctrl & FCCF_CTRL_CRC) ? 2u : 0u);
-    uint16_t fp = ModBusCRC16(n->cfg.rx_buf, crc_len);
+    uint32_t crc_len = n->pos - rx_crc_bytes(n);
+    uint32_t fp = Crc32ISOHDLC(n->cfg.rx_buf, crc_len); /* 去重指纹, 与帧校验宽度无关 */
 
     if (addr_en && f.dst != n->cfg.addr)
         return; /* 不是发给本机的, 静默丢弃 */

@@ -19,14 +19,14 @@ module tb_fccf;
     // ---------------- 主 DUT ----------------
     reg        rx_require_crc = 1'b0;
     reg        rx_addr_check  = 1'b0;
-    reg [23:0] rx_addr        = 24'h0000A5;
+    reg [15:0] rx_addr        = 16'h00A5;
     reg        rx_resync_en   = 1'b1;
     reg [7:0]  rx_din         = 8'h00;
     reg        rx_din_valid   = 1'b0;
     wire       rx_din_ready;
     wire       rx_frame_valid;
     wire [31:0] rx_frame_cmd;
-    wire [23:0] rx_frame_dst, rx_frame_src;
+    wire [15:0] rx_frame_dst, rx_frame_src;
     wire       rx_frame_echo, rx_frame_has_cmd;
     wire [31:0] rx_frame_len;
     wire [7:0] rx_dout;
@@ -38,7 +38,7 @@ module tb_fccf;
 
     reg        tx_req_valid = 1'b0;
     wire       tx_req_ready;
-    reg [23:0] tx_req_dst = 24'd0, tx_req_src = 24'd0;
+    reg [15:0] tx_req_dst = 16'd0, tx_req_src = 16'd0;
     reg        tx_req_addr_en = 1'b0, tx_req_with_src = 1'b0;
     reg [31:0] tx_req_cmd = 32'd0;
     reg        tx_req_echo = 1'b0, tx_req_crc_en = 1'b0;
@@ -82,10 +82,11 @@ module tb_fccf;
     );
 
     // TX 数据源：按消费节拍推进索引
-    reg [7:0]   tx_data_mem [0:255];
+    // 65536 字节数据用于触发 len_size=4 -> CRC32 编码
+    reg [7:0]   tx_data_mem [0:65535];
     reg [31:0]  tx_data_idx = 32'd0, tx_dlen = 32'd0;
     reg         tx_active = 1'b0, tx_idx_reset = 1'b0;
-    assign tx_din_w       = tx_active ? tx_data_mem[tx_data_idx[7:0]] : 8'h00;
+    assign tx_din_w       = tx_active ? tx_data_mem[tx_data_idx[15:0]] : 8'h00;
     assign tx_din_valid_w = tx_active && (tx_data_idx < tx_dlen);
 
     // ---------------- 小缓冲 DUT（帧尾 CRC 无处安放） ----------------
@@ -94,13 +95,13 @@ module tb_fccf;
     wire       s_din_ready, s_frame_valid, s_err_valid;
     wire [31:0] s_stat_drop;
     fccf_rx #(
-        .RX_BUF_SIZE  (12),
+        .RX_BUF_SIZE  (11),
         .IDLE_CYCLES  (0),
         .RESYNC_TRIES (0)
     ) u_small (
         .clk(clk), .rst_n(rst_n),
         .cfg_require_crc(1'b0), .cfg_addr_check(1'b0),
-        .cfg_addr(24'd0), .cfg_resync_en(1'b0),
+        .cfg_addr(16'd0), .cfg_resync_en(1'b0),
         .din(s_din), .din_valid(s_din_valid), .din_ready(s_din_ready),
         .frame_valid(s_frame_valid), .dout_ready(1'b1),
         .err_valid(s_err_valid), .stat_drop(s_stat_drop)
@@ -113,14 +114,14 @@ module tb_fccf;
     reg        s_got_frame = 1'b0;
     reg        s_cap_reset = 1'b0;
     reg [31:0] cap_cmd = 32'd0, cap_len = 32'd0;
-    reg [23:0] cap_dst = 24'd0, cap_src = 24'd0;
+    reg [15:0] cap_dst = 16'd0, cap_src = 16'd0;
     reg        cap_echo = 1'b0, cap_has_cmd = 1'b0;
     reg [31:0] err_cnt = 32'd0;
     reg [7:0]  last_err = 8'h00;
     reg [7:0]  out_mem [0:255];
     reg [31:0] out_n = 32'd0;
 
-    reg [7:0]  tx_out_mem [0:255];
+    reg [7:0]  tx_out_mem [0:65551];
     reg [31:0] tx_out_n = 32'd0;
 
     always @(posedge clk) begin
@@ -129,8 +130,8 @@ module tb_fccf;
             frame_cnt  <= 32'd0;
             cap_cmd    <= 32'd0;
             cap_len    <= 32'd0;
-            cap_dst    <= 24'd0;
-            cap_src    <= 24'd0;
+            cap_dst    <= 16'd0;
+            cap_src    <= 16'd0;
             cap_echo   <= 1'b0;
             cap_has_cmd<= 1'b0;
             err_cnt    <= 32'd0;
@@ -263,7 +264,7 @@ module tb_fccf;
 
     // 收集 TX 一帧；dlen 字节数据从 tx_data_mem[0..] 取
     task tx_send(
-        input [23:0] dst, input [23:0] src, input addr_en, input with_src,
+        input [15:0] dst, input [15:0] src, input addr_en, input with_src,
         input [31:0] cmd, input echo, input crc_en,
         input prefix_en, input [7:0] prefix, input integer dlen
     );
@@ -355,16 +356,16 @@ module tb_fccf;
         check("RX-04 one FRAME error", err_cnt == 32'd1 && last_err == `FCCF_ERR_FRAME);
         check("RX-04 bad counter increments", rx_stat_bad > bad_before);
 
-        // ===== 5. 主从地址帧 AF B4 A5 00 00 01 00 00 05 =====
+        // ===== 5. 主从地址帧 AF B4 A5 00 01 00 05 =====
         clear_cap(); clear_input();
         push(8'hAF); push(8'hB4);
-        push(8'hA5); push(8'h00); push(8'h00);
-        push(8'h01); push(8'h00); push(8'h00);
+        push(8'hA5); push(8'h00);
+        push(8'h01); push(8'h00);
         push(8'h05);
         feed_all(); idle(6);
         check_frame("RX-05 master/slave addr frame", 32'd5, 32'd0, 1'b1, 1'b1);
         check("RX-05 dst/src values",
-              cap_dst == 24'h0000A5 && cap_src == 24'h000001);
+              cap_dst == 16'h00A5 && cap_src == 16'h0001);
 
         // ===== 6. 裸数据帧 AF 01 04 01 02 03 04 =====
         clear_cap(); clear_input();
@@ -382,6 +383,24 @@ module tb_fccf;
         feed_all(); idle(6);
         check_frame("RX-07 2-byte cmd ER", 32'h5245, 32'd1, 1'b1, 1'b0);
         check("RX-07 error code 03", out_mem[0] == 8'h03);
+
+        // ===== 7b. len_size=4 -> 4 字节 CRC32（小帧手构，长度域非最小也可解析） =====
+        clear_cap(); clear_input();
+        push(8'hAF); push(8'h47); push(8'h05);
+        push(8'h01); push(8'h00); push(8'h00); push(8'h00);
+        push(8'h5A);
+        push(8'h57); push(8'h61); push(8'hF0); push(8'h71);
+        feed_all(); idle(6);
+        check_frame("RX-CRC32 good frame", 32'd5, 32'd1, 1'b1, 1'b0);
+        check("RX-CRC32 payload", out_mem[0] == 8'h5A && err_cnt == 32'd0);
+
+        clear_cap(); clear_input();
+        push(8'hAF); push(8'h47); push(8'h05);
+        push(8'h01); push(8'h00); push(8'h00); push(8'h00);
+        push(8'h5B);                       // 改数据 -> CRC32 失配
+        push(8'h57); push(8'h61); push(8'hF0); push(8'h71);
+        feed_all(); idle(6);
+        check("RX-CRC32 bad checksum rejected", !got_frame && err_cnt == 32'd1);
 
         // ===== 8. 无效控制字 AF 00：静默 =====
         clear_cap(); clear_input();
@@ -481,8 +500,8 @@ module tb_fccf;
         rx_addr_check = 1'b1;
         clear_cap(); clear_input();
         push(8'hAF); push(8'hB4);
-        push(8'hA6); push(8'h00); push(8'h00);   // 目标 0xA6 != 本机 0xA5
-        push(8'h01); push(8'h00); push(8'h00); push(8'h05);
+        push(8'hA6); push(8'h00);   // 目标 0x00A6 != 本机 0x00A5
+        push(8'h01); push(8'h00); push(8'h05);
         feed_all(); idle(6);
         check("RX-18 address filter drops", !got_frame);
         rx_addr_check = 1'b0;
@@ -490,8 +509,8 @@ module tb_fccf;
         // ===== 19. 小缓冲：帧尾 CRC 放不下，整帧作废 =====
         clear_cap(); clear_input();
         push(8'hAF); push(8'hDC);
-        push(8'h01); push(8'h01); push(8'h01); push(8'h01); push(8'h01); push(8'h01);
-        push(8'h05); push(8'h00); push(8'h00); push(8'h00);
+        push(8'h01); push(8'h01); push(8'h01); push(8'h01);
+        push(8'h05); push(8'h00); push(8'h00); push(8'h00); push(8'h00);
         push(8'hAF); push(8'h24); push(8'h05);
         feed_small(0, in_n); idle(10);
         check("RX-19 CRC tail no room -> drop", s_stat_drop >= 32'd1);
@@ -526,10 +545,10 @@ module tb_fccf;
               tx_out_mem[6] == 8'h04);
 
         // T5: 主从地址帧
-        tx_send(24'h0000A5, 24'h000001, 1'b1, 1'b1, 32'd5, 1'b1, 1'b0, 1'b0, 8'h00, 0);
+        tx_send(16'h00A5, 16'h0001, 1'b1, 1'b1, 32'd5, 1'b1, 1'b0, 1'b0, 8'h00, 0);
         dump_tx(5);
-        check("TX-05 AF B4 A5 00 00 01 00 00 05", tx_out_n == 32'd9 &&
-              tx_out_mem[1] == 8'hB4 && tx_out_mem[8] == 8'h05);
+        check("TX-05 AF B4 A5 00 01 00 05", tx_out_n == 32'd7 &&
+              tx_out_mem[1] == 8'hB4 && tx_out_mem[6] == 8'h05);
 
         // T6: 指令 + 数据
         tx_data_mem[0]=8'hDE; tx_data_mem[1]=8'hAD;
@@ -544,6 +563,17 @@ module tb_fccf;
         dump_tx(7);
         check("TX-07 AF 09 45 52 01 03", tx_out_n == 32'd6 &&
               tx_out_mem[1] == 8'h09 && tx_out_mem[5] == 8'h03);
+
+        // T8: 65536 字节数据 -> 4 字节长度字段 + 4 字节 CRC32
+        for (j = 0; j < 65536; j = j + 1) tx_data_mem[j] = 8'h5A;
+        tx_send(16'd0, 16'd0, 1'b0, 1'b0, 32'd5, 1'b0, 1'b1, 1'b0, 8'h00, 65536);
+        dump_tx(8);
+        check("TX-08 CRC32 frame length", tx_out_n == 32'd65547);
+        check("TX-08 ctrl/len fields", tx_out_mem[1] == 8'h47 &&
+              tx_out_mem[2] == 8'h05 && tx_out_mem[5] == 8'h01);
+        check("TX-08 CRC32 little endian", tx_out_mem[65543] == 8'hCC &&
+              tx_out_mem[65544] == 8'hE6 && tx_out_mem[65545] == 8'hB5 &&
+              tx_out_mem[65546] == 8'hB8);
 
         // ===== 27. TX -> RX 回环：重新发 T4 再把字节喂回解析器 =====
         tx_data_mem[0]=8'h01; tx_data_mem[1]=8'h02;

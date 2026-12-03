@@ -7,11 +7,11 @@
 
 | 实现 | 源文件 | 用例 | 当前结果 |
 | --- | --- | --- | --- |
-| C | `c/src/fccf.c`、`c/src/crc.c` | `crc_test` 3 条 + `fccf_test` 141 条 | 144/144 通过 |
-| Zig | `zig/fccf.zig` | 36 个 `test` 块 | 36/36 通过 |
-| Rust | `rust/src/lib.rs` | 34 个 `#[test]` + 1 doctest | 35/35 通过 |
-| Python | `python/fccf.py` | `python/test_fccf.py` 46 条 | 46/46 通过 |
-| Verilog | `verilog/rtl/*.v` | `tb_fccf.v` 43 条断言 + 7 组 C↔RTL 向量 diff | 43/43 通过，diff 一致 |
+| C | `c/src/fccf.c`、`c/src/crc.c` | `crc_test` 6 条 + `fccf_test` 156 条 | 162/162 通过 |
+| Zig | `zig/fccf.zig` | 38 个 `test` 块 | 38/38 通过 |
+| Rust | `rust/src/lib.rs` | 36 个 `#[test]` + 1 doctest | 37/37 通过 |
+| Python | `python/fccf.py` | `python/test_fccf.py` 47 条 | 47/47 通过 |
+| Verilog | `verilog/rtl/*.v` | `tb_fccf.v` 49 条断言 + 8 组 C↔RTL 向量 diff | 49/49 通过，diff 一致 |
 
 ---
 
@@ -52,7 +52,10 @@ cc -std=c99 -Wall -Wextra -I../src fccf_test.c ../src/fccf.c ../src/crc.c -o fcc
 [ok] ModBusCRC16(zeros, 5) == 0x0024
 [ok] ModBusCRC16((const uint8_t *)"123456789", 9) == 0x4B37
 [ok] ModBusCRC16(zeros, 0) == 0xFFFF
---- 3/3 passed
+[ok] Crc32ISOHDLC("123456789", 9) == 0xCBF43926
+[ok] Crc32ISOHDLC(zeros, 5) == 0xC622F71D
+[ok] Crc32ISOHDLC(zeros, 0) == 0x00000000
+--- 6/6 passed
 ```
 
 **退出码**：全部通过返回 `0`，有任一断言失败返回 `1`，可直接用于 CI。
@@ -103,7 +106,7 @@ cd python
 python3 -m unittest -v test_fccf
 ```
 
-46 条用例全部通过（`Ran 46 tests ... OK`）。用例覆盖 CRC 标准值、帧长预判、
+47 条用例全部通过（`Ran 47 tests ... OK`）。用例覆盖 CRC16/CRC32 标准值、帧长预判、
 7 组共用向量、绑定/退路、错误码兜底、重发超时、去重窗口、`AF 00` 静默、
 数据域含 `AF`、严格模式、坏帧救帧、4 KB 噪声、半帧静默超时、统计快照与 32 位时间戳回绕。
 
@@ -131,15 +134,18 @@ OK: C and RTL byte streams are identical
 
 ## 3. 用例清单
 
-### 3.1 CRC（`c/test/crc_test.c`，3 条）
+### 3.1 CRC（`c/test/crc_test.c`，6 条）
 
 | 断言 | 目的 |
 | --- | --- |
 | `ModBusCRC16(zeros, 5) == 0x0024` | 标准 CRC-16/MODBUS 值（线上小端 `24 00`），防止改动表算法时静默漂移 |
 | `ModBusCRC16("123456789", 9) == 0x4B37` | 对齐 CRC-16/MODBUS 标准值 `0x4B37`（线上小端 `37 4B`） |
 | `ModBusCRC16(zeros, 0) == 0xFFFF` | 空输入返回初值 |
+| `Crc32ISOHDLC("123456789", 9) == 0xCBF43926` | CRC-32/ISO-HDLC 标准值（zlib 兼容） |
+| `Crc32ISOHDLC(zeros, 5) == 0xC622F71D` | 防止 CRC32 实现漂移 |
+| `Crc32ISOHDLC(zeros, 0) == 0x00000000` | init ^ xorout |
 
-### 3.2 协议、绑定与事务（`c/test/fccf_test.c`，141 条 / 47 组）
+### 3.2 协议、绑定与事务（`c/test/fccf_test.c`，156 条 / 48 组）
 
 | # | 组 | 断言数 | 覆盖点 |
 | --- | --- | --- | --- |
@@ -210,7 +216,7 @@ OK: C and RTL byte streams are identical
 `frameLen: 与编码器输出一致` 把编码器实际输出的每个前缀都喂给 `frameLen`：返回非 `null` 时必须等于
 完整帧长，保证「预判长度」和「编码长度」不会各算一套。
 
-### 3.4 Rust（34 条 + 1 doctest）
+### 3.4 Rust（36 条 + 1 doctest）
 
 `encode_point_to_point_echo`、`encode_with_address`、`encode_cmd_with_crc_and_data`、
 `encode_data_frame`、`decode_crc_ok_and_bad`、`slave_echo_reply`、`unbound_cmd_replies_unknown`、
@@ -225,26 +231,26 @@ OK: C and RTL byte streams are identical
 `af_in_payload_does_not_split_frame`、`resync_disabled_has_no_salvage`、
 `crc_tail_not_fitting_invalidates_frame`
 
-### 3.5 Python（`python/test_fccf.py`，46 条）
+### 3.5 Python（`python/test_fccf.py`，47 条）
 
 | 组 | 用例数 | 覆盖 |
 | --- | --- | --- |
-| CRC / 帧长 | 5 | `crc16` 标准值、7 组帧长向量、信息不足 / 4 字节全 `FF` |
-| 编码 / 解码 | 11 | 7 组共用向量逐字节比对、CRC 对错、缓冲不足 |
+| CRC / 帧长 | 5 | `crc16` / `crc32` 标准值、7 组帧长向量、信息不足 / 4 字节全 `FF` |
+| 编码 / 解码 | 12 | 7 组共用向量逐字节比对、CRC16/CRC32 对错、65536 字节数据触发 CRC32、缓冲不足 |
 | 绑定与分发 | 11 | 指令 / 指令+数据 / 裸数据 / 应答 / 错误绑定、退路、覆盖、地址过滤、去重 |
 | 事务 | 6 | 10 ms × 5 次重发、50 ms 超时、abort、`TX_BUSY` / `NO_WRITE`、32 位回绕 |
 | 抗干扰 | 13 | `AF 00`、数据含 `AF`、严格模式、救帧、超长声明、4 KB 噪声、半帧超时、重入、统计、CRC 无处安放 |
 
-### 3.6 Verilog（`verilog/tb/tb_fccf.v`，43 条）
+### 3.6 Verilog（`verilog/tb/tb_fccf.v`，49 条）
 
 | 组 | 断言数 | 覆盖 |
 | --- | --- | --- |
-| RX-01 ~ RX-10 | 14 | README 全部帧向量、CRC 对错、主从地址、裸数据、2 字节指令、`AF 00` 静默、一包两帧 |
-| RX-11 ~ RX-19 | 14 | 严格模式、4 KB 伪随机噪声、超长声明不吞真帧、坏帧救真帧 / 关闭救帧、半帧静默超时、地址过滤、12 字节缓冲下 CRC 无处安放 |
-| TX-01 ~ TX-07 | 7 | 7 组编码请求（自动宽度、prefix、地址、CRC），字节流 dump 给 C diff |
+| RX-01 ~ RX-10 | 14 | README 全部帧向量、CRC16/CRC32 对错、主从地址、裸数据、2 字节指令、`AF 00` 静默、一包两帧 |
+| RX-11 ~ RX-19 | 14 | 严格模式、4 KB 伪随机噪声、超长声明不吞真帧、坏帧救真帧 / 关闭救帧、半帧静默超时、地址过滤、11 字节缓冲下 CRC 无处安放 |
+| TX-01 ~ TX-08 | 8 | 8 组编码请求（自动宽度、prefix、地址、CRC16/CRC32），字节流 dump 给 C diff |
 | LOOP-01 ~ LOOP-02 | 4 | TX 输出回灌 RX：裸数据帧一致、数据域含 `AF` 仍解析为单帧 |
 
-`tb/tb_fccf.v` 另实例化一个 `RX_BUF_SIZE=12` 的 `fccf_rx`，专门覆盖「字段收齐但帧尾 CRC 放不下」
+`tb/tb_fccf.v` 另实例化一个 `RX_BUF_SIZE=11` 的 `fccf_rx`，专门覆盖「字段收齐但帧尾 CRC 放不下」
 这条在软件里曾导致越界移位的路径。
 
 ---
@@ -256,8 +262,9 @@ OK: C and RTL byte streams are identical
 | 场景 | 字节 | 备注 |
 | --- | --- | --- |
 | 指令 5 请求 | `AF 24 05` | `echo=1`，无地址、无校验 |
-| 主从请求 | `AF B4 A5 00 00 01 00 00 05` | 目标 `A5`、源 `01` |
-| 带校验请求 | `AF 65 05 01 00 FF 45` | 整帧 CRC，低字节先发（小端） |
+| 主从请求 | `AF B4 A5 00 01 00 05` | 目标 `00A5`、源 `0001` |
+| 带校验请求 | `AF 65 05 01 00 FF 45` | 整帧 CRC16，低字节先发（小端） |
+| 4 字节长度 + CRC32 | `AF 47 05 00 00 01 00 … CC E6 B5 B8` | 65536 字节 `0x5A` 数据，CRC32-ISO-HDLC |
 | 回显应答 | `AF 25 05 01 00` | 指令 5 + 错误码 `0x00` |
 | 老式失败应答 | `AF 09 45 52 01 03` | `"ER"` + 原因 `0x03` |
 | 指令 + 数据 | `AF 25 05 04 01 02 03 04` | `send_cmd_data(0, 5, 4 字节)`，无校验无地址 |

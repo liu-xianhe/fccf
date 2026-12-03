@@ -14,5 +14,12 @@ int main(void)
     /* 空输入: 初值原样返回 */
     TEST(ModBusCRC16(zeros, 0) == 0xFFFF);
 
+    /* CRC-32/ISO-HDLC (zlib 兼容): "123456789" -> 0xCBF43926 */
+    TEST(Crc32ISOHDLC((const uint8_t *)"123456789", 9) == 0xCBF43926u);
+    /* 5 个 0x00 -> 0xC622F71D */
+    TEST(Crc32ISOHDLC(zeros, 5) == 0xC622F71Du);
+    /* 空输入: init ^ xorout = 0 (与 zlib.crc32(b"") 一致) */
+    TEST(Crc32ISOHDLC(zeros, 0) == 0x00000000u);
+
     return TEST_REPORT();
 }
