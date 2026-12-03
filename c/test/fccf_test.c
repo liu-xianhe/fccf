@@ -202,25 +202,25 @@ int main(void)
     TEST(fccf_send_cmd(&n, 0, 5) == FCCF_OK);
     TEST(eq_hex(out, out_len, "AF B4 A5 00 00 01 00 00 05"));
 
-    /* 3. 编码: 指令 + 数据 + 校验 -> AF 65 05 01 00 45 FF */
+    /* 3. 编码: 指令 + 数据 + 校验 -> AF 65 05 01 00 FF 45 */
     out_clear();
     setup(&n, 0, 0, true, true, false);
     {
         uint8_t d = 0x00;
         TEST(fccf_send_cmd_data(&n, 0, 5, &d, 1) == FCCF_OK);
     }
-    TEST(eq_hex(out, out_len, "AF 65 05 01 00 45 FF"));
+    TEST(eq_hex(out, out_len, "AF 65 05 01 00 FF 45"));
 
     /* 4. 解码: AF 25 05 01 03 */
     setup(&n, 0, 0, true, true, false);
     frames = fccf_feed(&n, (const uint8_t *)"\xAF\x25\x05\x01\x03", 5);
     TEST(frames == 1);
 
-    /* 5. 解码: 带校验 AF 65 05 01 00 45 FF -> 校验通过 */
+    /* 5. 解码: 带校验 AF 65 05 01 00 FF 45 -> 校验通过 */
     setup(&n, 0, 0, true, true, false);
     reset_counters();
     fccf_bind_error(&n, FCCF_ERR_ANY, on_err_any, NULL);
-    frames = fccf_feed(&n, (const uint8_t *)"\xAF\x65\x05\x01\x00\x45\xFF", 7);
+    frames = fccf_feed(&n, (const uint8_t *)"\xAF\x65\x05\x01\x00\xFF\x45", 7);
     TEST(frames == 1);
     TEST(last_err == 0);
 
@@ -321,7 +321,7 @@ int main(void)
     /* 17. 坏校验后重新同步: 同一包内的后续好帧仍能被解析 */
     setup(&n, 0, 0, true, true, false);
     frames = fccf_feed(&n, (const uint8_t *)"\xAF\x65\x05\x01\x00\x00\x00"
-                                         "\xAF\x65\x05\x01\x00\x45\xFF", 14);
+                                         "\xAF\x65\x05\x01\x00\xFF\x45", 14);
     TEST(frames == 1);
 
     /* 18. 纯数据帧: 无指令, 数据 4 字节 */
@@ -427,7 +427,7 @@ int main(void)
     /* 29. 帧长预判: 各档帧 (与 Zig / Rust 版同一组向量) */
     TEST(fccf_frame_len((const uint8_t *)"\xAF\x24\x05", 3) == 3);
     TEST(fccf_frame_len((const uint8_t *)"\xAF\x25\x05\x01\x00", 5) == 5);
-    TEST(fccf_frame_len((const uint8_t *)"\xAF\x65\x05\x01\x00\x45\xFF", 7) == 7);
+    TEST(fccf_frame_len((const uint8_t *)"\xAF\x65\x05\x01\x00\xFF\x45", 7) == 7);
     TEST(fccf_frame_len((const uint8_t *)"\xAF\xB4\xA5\x00\x00\x01\x00\x00\x05", 9) == 9);
     TEST(fccf_frame_len((const uint8_t *)"\xAF\x01\x04\x01\x02\x03\x04", 7) == 7);
 
@@ -470,7 +470,7 @@ int main(void)
     fccf_bind_cmd(&n, 5, on_cmd, NULL);
     TEST(fccf_feed(&n, (const uint8_t *)"\xAF\x24\x05", 3) == 0);
     TEST(cmd_cnt == 0 && out_cnt == 0);
-    TEST(fccf_feed(&n, (const uint8_t *)"\xAF\x65\x05\x01\x00\x45\xFF", 7) == 1);
+    TEST(fccf_feed(&n, (const uint8_t *)"\xAF\x65\x05\x01\x00\xFF\x45", 7) == 1);
     TEST(cmd_cnt == 1 && last_cmd == 5);
     g_strict = false;
 
@@ -484,7 +484,7 @@ int main(void)
     frames = fccf_feed(&n, (const uint8_t *)"\xAF\x65\x05\x05\xAF\x24\x05\xAA\xBB\x00\x00", 11);
     TEST(frames == 1 && cmd_cnt == 1 && last_cmd == 5);
     /* 救出来的内层帧没带 CRC, 但本机配置了 crc, 应答按本机配置出帧 */
-    TEST(eq_hex(out, out_len, "AF 65 05 01 00 45 FF"));
+    TEST(eq_hex(out, out_len, "AF 65 05 01 00 FF 45"));
 
     /* 36. 声明长度超出接收缓冲: 立刻判坏帧, 不吞掉后面的真帧 */
     out_clear();
@@ -520,7 +520,7 @@ int main(void)
         TEST(cmd_cnt == 0 && data_cnt == 0 && out_cnt == 0);
 
         /* 噪声之后状态仍是干净的 */
-        TEST(fccf_feed(&n, (const uint8_t *)"\xAF\x65\x05\x01\x00\x45\xFF", 7) == 1);
+        TEST(fccf_feed(&n, (const uint8_t *)"\xAF\x65\x05\x01\x00\xFF\x45", 7) == 1);
         TEST(cmd_cnt == 1);
         g_strict = false;
     }

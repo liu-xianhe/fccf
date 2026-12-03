@@ -4,7 +4,7 @@ FCCF v0.4 的 Zig 实现，单文件、零依赖，只需要 Zig 标准库。
 
 | 文件 | 作用 |
 | --- | --- |
-| `fccf.zig` | 协议常量、`Config`、`Node`（编解码 + 节点逻辑）、`crc16`、`frameLen`，以及 24 条测试 |
+| `fccf.zig` | 协议常量、`Config`、`Node`（编解码 + 节点逻辑）、`crc16`、`frameLen`，以及 36 条测试 |
 
 没有 `build.zig`，直接 `@import` 源文件即可：
 

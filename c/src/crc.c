@@ -2,11 +2,9 @@
 
 /* 查表法 CRC16-Modbus (poly 0xA001, init 0xFFFF), 表为私有, 不导出符号。
  *
- * 注意返回值约定: 返回值的**高字节就是上线时先发的那个字节**。
- * 例如 "123456789" 的标准 CRC 值为 0x4B37, 本函数返回 0x374B,
- * 编码处用 put_le(..., 2) 写出后线上顺序为 4B 37 —— 即 CRC 高字节先发,
- * 与 Modbus RTU 的"低字节先发"相反。本协议收发使用同一约定, 自洽即可;
- * 若要与 Modbus 设备/工具对齐, 需在两端交换 CRC 的两个字节。
+ * 返回标准 CRC 寄存器值: "123456789" -> 0x4B37, 5 个 0x00 -> 0x0024。
+ * 协议规定所有多字节字段(含 CRC)一律小端, 编码处用 put_le(..., 2) 写出,
+ * 因此帧尾线上顺序为 37 4B / 24 00 —— 与 Modbus RTU 的低字节先发一致。
  */
 static const uint8_t auchCRCHi[256] = {
     0x00, 0xC1, 0x81, 0x40, 0x01, 0xC0, 0x80, 0x41, 0x01, 0xC0, 0x80, 0x41, 0x00, 0xC1, 0x81,
@@ -49,7 +47,7 @@ static const uint8_t auchCRCLo[256] = {
     0x44, 0x84, 0x85, 0x45, 0x87, 0x47, 0x46, 0x86, 0x82, 0x42, 0x43, 0x83, 0x41, 0x81, 0x80,
     0x40};
 
-/* 返回值为协议约定顺序: 高字节先发 (见文件头说明) */
+/* 返回标准 CRC 寄存器值, 由调用方按小端写出 (见文件头说明) */
 uint16_t ModBusCRC16(const uint8_t *data, uint32_t len)
 {
     uint8_t hi = 0xFF;
@@ -61,5 +59,5 @@ uint16_t ModBusCRC16(const uint8_t *data, uint32_t len)
         hi = (uint8_t)(lo ^ auchCRCHi[idx]);
         lo = auchCRCLo[idx];
     }
-    return (uint16_t)(((uint16_t)hi << 8) | lo);
+    return (uint16_t)(((uint16_t)lo << 8) | hi);
 }

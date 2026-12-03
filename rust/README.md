@@ -4,7 +4,7 @@ FCCF v0.4 的 Rust 实现，单文件 crate、无外部依赖，需要 `std`（�
 
 | 文件 | 作用 |
 | --- | --- |
-| `src/lib.rs` | 协议常量、`Config`、`Node`、`crc16`，以及 29 条测试 + doctest |
+| `src/lib.rs` | 协议常量、`Config`、`Node`、`crc16`，以及 34 条测试 + 1 条 doctest |
 | `Cargo.toml` | crate 定义（`name = "fccf"`, `edition = "2021"`） |
 
 作为依赖引入：

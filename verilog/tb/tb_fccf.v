@@ -337,12 +337,12 @@ module tb_fccf;
         check_frame("RX-02 reply AF25 05 01 00", 32'd5, 32'd1, 1'b1, 1'b1);
         check("RX-02 data byte 00", out_mem[0] == 8'h00);
 
-        // ===== 3. 带 CRC 应答 AF 65 05 01 00 45 FF =====
+        // ===== 3. 带 CRC 应答 AF 65 05 01 00 FF 45 =====
         clear_cap(); clear_input();
         push(8'hAF); push(8'h65); push(8'h05); push(8'h01); push(8'h00);
-        push(8'h45); push(8'hFF);
+        push(8'hFF); push(8'h45);
         feed_all(); idle(6);
-        check_frame("RX-03 CRC frame AF65..45FF", 32'd5, 32'd1, 1'b1, 1'b1);
+        check_frame("RX-03 CRC frame AF65..FF45", 32'd5, 32'd1, 1'b1, 1'b1);
         check("RX-03 data byte 00", out_mem[0] == 8'h00);
 
         // ===== 4. CRC 错一位 =====
@@ -410,7 +410,7 @@ module tb_fccf;
         check("RX-11 strict rejects no-CRC", !got_frame && err_cnt == 32'd1);
         clear_cap(); clear_input();
         push(8'hAF); push(8'h65); push(8'h05); push(8'h01); push(8'h00);
-        push(8'h45); push(8'hFF);
+        push(8'hFF); push(8'h45);
         feed_all(); idle(6);
         check_frame("RX-11 strict accepts CRC frame", 32'd5, 32'd1, 1'b1, 1'b1);
         rx_require_crc = 1'b0;
@@ -433,7 +433,7 @@ module tb_fccf;
         // ===== 13. 噪声之后仍能正常收帧 =====
         clear_cap(); clear_input();
         push(8'hAF); push(8'h65); push(8'h05); push(8'h01); push(8'h00);
-        push(8'h45); push(8'hFF);
+        push(8'hFF); push(8'h45);
         feed_all(); idle(6);
         check_frame("RX-13 clean state after noise", 32'd5, 32'd1, 1'b1, 1'b1);
 
@@ -513,8 +513,8 @@ module tb_fccf;
         // T3: 带 CRC 应答
         tx_send(24'd0, 24'd0, 1'b0, 1'b0, 32'd5, 1'b1, 1'b1, 1'b1, 8'h00, 0);
         dump_tx(3);
-        check("TX-03 AF 65 05 01 00 45 FF", tx_out_n == 32'd7 &&
-              tx_out_mem[5] == 8'h45 && tx_out_mem[6] == 8'hFF);
+        check("TX-03 AF 65 05 01 00 FF 45", tx_out_n == 32'd7 &&
+              tx_out_mem[5] == 8'hFF && tx_out_mem[6] == 8'h45);
 
         // T4: 裸数据 4 字节
         tx_data_mem[0]=8'h01; tx_data_mem[1]=8'h02;

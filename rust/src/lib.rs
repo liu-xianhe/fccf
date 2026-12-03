@@ -198,8 +198,8 @@ enum Step {
     Over,
 }
 
-/// CRC16-Modbus。返回值高字节即线上首字节（与 C 版 ModBusCRC16 一致），
-/// 编码时按低字节先写，故帧尾 CRC 为高字节在前。
+/// CRC16-Modbus，返回标准 CRC 寄存器值（与 C 版 ModBusCRC16 一致）。
+/// 协议所有多字节字段小端，编码时按低字节先写，故帧尾 CRC 也是低字节先发。
 pub fn crc16(data: &[u8]) -> u16 {
     let mut crc: u16 = 0xFFFF;
     for &b in data {
@@ -212,7 +212,7 @@ pub fn crc16(data: &[u8]) -> u16 {
             };
         }
     }
-    crc.swap_bytes()
+    crc
 }
 
 fn put_le(buf: &mut [u8], v: u32, nbytes: usize) {
@@ -1270,7 +1270,7 @@ mod tests {
         let (mut tx, mut rx, mut dup) = ([0u8; 64], [0u8; 64], [0u8; 64]);
         let mut n = node(0, true, true, false, &mut tx, &mut rx, &mut dup, &cap);
         n.send_cmd_data(0, 5, &[0x00]).unwrap();
-        assert_eq!(cap.bytes(), vec![0xAF, 0x65, 0x05, 0x01, 0x00, 0x45, 0xFF]);
+        assert_eq!(cap.bytes(), vec![0xAF, 0x65, 0x05, 0x01, 0x00, 0xFF, 0x45]);
     }
 
     #[test]
@@ -1290,7 +1290,7 @@ mod tests {
         let errs = Rc::new(Cell::new(0u32));
         let e = errs.clone();
         n.bind_error(ERR_ANY, move |_| e.set(e.get() + 1));
-        assert_eq!(n.feed(&[0xAF, 0x65, 0x05, 0x01, 0x00, 0x45, 0xFF]), 1);
+        assert_eq!(n.feed(&[0xAF, 0x65, 0x05, 0x01, 0x00, 0xFF, 0x45]), 1);
         assert_eq!(errs.get(), 0);
         assert_eq!(n.feed(&[0xAF, 0x65, 0x05, 0x01, 0x00, 0x45, 0x00]), 0);
         assert_eq!(errs.get(), 1);
@@ -1503,7 +1503,7 @@ mod tests {
         assert_eq!(frame_len(&[0xAF, 0x24, 0x05]), Some(3));
         assert_eq!(frame_len(&[0xAF, 0x25, 0x05, 0x01, 0x00]), Some(5));
         assert_eq!(
-            frame_len(&[0xAF, 0x65, 0x05, 0x01, 0x00, 0x45, 0xFF]),
+            frame_len(&[0xAF, 0x65, 0x05, 0x01, 0x00, 0xFF, 0x45]),
             Some(7)
         );
         assert_eq!(
@@ -1584,7 +1584,7 @@ mod tests {
         assert_eq!(n.feed(&[0xAF, 0x24, 0x05]), 0); // 无 CRC -> 拒
         assert_eq!(cnt.get(), 0);
         assert_eq!(cap.count(), 0);
-        assert_eq!(n.feed(&[0xAF, 0x65, 0x05, 0x01, 0x00, 0x45, 0xFF]), 1);
+        assert_eq!(n.feed(&[0xAF, 0x65, 0x05, 0x01, 0x00, 0xFF, 0x45]), 1);
         assert_eq!(cnt.get(), 1);
     }
 
@@ -1607,7 +1607,7 @@ mod tests {
         ];
         assert_eq!(n.feed(&inp), 1);
         assert_eq!(cnt.get(), 1);
-        assert_eq!(cap.bytes(), vec![0xAF, 0x65, 0x05, 0x01, 0x00, 0x45, 0xFF]);
+        assert_eq!(cap.bytes(), vec![0xAF, 0x65, 0x05, 0x01, 0x00, 0xFF, 0x45]);
     }
 
     #[test]
@@ -1658,7 +1658,7 @@ mod tests {
         assert_eq!(cap.count(), 0);
 
         // 噪声之后状态仍然干净
-        assert_eq!(n.feed(&[0xAF, 0x65, 0x05, 0x01, 0x00, 0x45, 0xFF]), 1);
+        assert_eq!(n.feed(&[0xAF, 0x65, 0x05, 0x01, 0x00, 0xFF, 0x45]), 1);
         assert_eq!(cnt.get(), 1);
     }
 

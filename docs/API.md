@@ -1,6 +1,6 @@
 # FCCF API 参考
 
-对应协议 **v0.3**、软件接口 **v0.4.2**，实现见 `c/src/fccf.h`、`zig/fccf.zig`、`rust/src/lib.rs`。
+对应协议 **v0.4.4**（全字段小端）、软件接口 **v0.4.2**，实现见 `c/src/fccf.h`、`zig/fccf.zig`、`rust/src/lib.rs`。
 三套软件实现语义一致，编码结果逐字节相同，可按项目语言任选其一。
 **Verilog IP 核**（[verilog/README.md](../verilog/README.md)）只做帧编解码，不含事务层，接口是 `valid/ready` 字节流。
 
@@ -469,7 +469,7 @@ pub const ErrorFn= *const fn (n: *Node, code: u8, user: ?*anyopaque) void;
 | 函数 | 说明 |
 | --- | --- |
 | `frameLen(bytes: []const u8) ?usize` | 按已收到的前缀推算整帧长度；信息不足 / 帧头不对 / 字段非法返回 `null` |
-| `crc16(data: []const u8) u16` | CRC16-Modbus，返回值高字节即线上首字节 |
+| `crc16(data: []const u8) u16` | CRC16-Modbus，返回标准 CRC 寄存器值；线上按小端写出 |
 
 `frameLen` 是纯函数，不读也不改 `Node` 的解析状态，用于 USART 中断里判断"这帧收完了没有"：
 

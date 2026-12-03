@@ -172,8 +172,8 @@ fn widthBytes(code: u32) u32 {
     return if (code == 3) 4 else code;
 }
 
-/// CRC16-Modbus。返回值高字节即线上首字节（与 C 版 ModBusCRC16 一致），
-/// 编码时按低字节先写，故帧尾 CRC 为高字节在前。
+/// CRC16-Modbus，返回标准 CRC 寄存器值（与 C 版 ModBusCRC16 一致）。
+/// 协议所有多字节字段小端，编码时按低字节先写，故帧尾 CRC 也是低字节先发。
 pub fn crc16(data: []const u8) u16 {
     var crc: u16 = 0xFFFF;
     for (data) |b| {
@@ -183,7 +183,7 @@ pub fn crc16(data: []const u8) u16 {
             if (crc & 1 != 0) crc = (crc >> 1) ^ 0xA001 else crc >>= 1;
         }
     }
-    return @byteSwap(crc);
+    return crc;
 }
 
 /// 已收到 `bytes` 这个前缀时，整帧一共该有多少字节（含帧头与 CRC）。
@@ -1093,7 +1093,7 @@ test "编码: 指令 + 数据 + 校验" {
     Capture.clear();
     var n = try makeNode(0, true, true, false);
     try n.sendCmdData(0, 5, &.{0x00});
-    try expectFrame(Capture.slice(), "AF 65 05 01 00 45 FF");
+    try expectFrame(Capture.slice(), "AF 65 05 01 00 FF 45");
 }
 
 test "编码: 裸数据帧" {
@@ -1107,7 +1107,7 @@ test "解码: 带校验帧通过" {
     var n = try makeNode(0, true, true, false);
     try n.bindError(err_any, onErrFrame, null);
     g_err = 0;
-    _ = n.feed(&[_]u8{ 0xAF, 0x65, 0x05, 0x01, 0x00, 0x45, 0xFF });
+    _ = n.feed(&[_]u8{ 0xAF, 0x65, 0x05, 0x01, 0x00, 0xFF, 0x45 });
     try testing.expectEqual(@as(u8, 0), g_err);
 }
 
@@ -1295,7 +1295,7 @@ test "frameLen: 各档帧长度" {
     // 回显应答: 指令 + 1 字节数据
     try testing.expectEqual(@as(?usize, 5), frameLen(&[_]u8{ 0xAF, 0x25, 0x05, 0x01, 0x00 }));
     // 带 CRC: AF 65 05 01 00 + 2
-    try testing.expectEqual(@as(?usize, 7), frameLen(&[_]u8{ 0xAF, 0x65, 0x05, 0x01, 0x00, 0x45, 0xFF }));
+    try testing.expectEqual(@as(?usize, 7), frameLen(&[_]u8{ 0xAF, 0x65, 0x05, 0x01, 0x00, 0xFF, 0x45 }));
     // 主从地址: 2 + 3 + 3 + 1
     try testing.expectEqual(
         @as(?usize, 9),
@@ -1381,7 +1381,7 @@ test "抗干扰: 严格模式拒收无 CRC 帧" {
     try testing.expectEqual(@as(u32, 0), n.feed(&[_]u8{ 0xAF, 0x24, 0x05 }));
     try testing.expectEqual(@as(u32, 0), g_cmd_cnt);
     try testing.expectEqual(@as(usize, 0), Capture.len);
-    try testing.expectEqual(@as(u32, 1), n.feed(&[_]u8{ 0xAF, 0x65, 0x05, 0x01, 0x00, 0x45, 0xFF }));
+    try testing.expectEqual(@as(u32, 1), n.feed(&[_]u8{ 0xAF, 0x65, 0x05, 0x01, 0x00, 0xFF, 0x45 }));
     try testing.expectEqual(@as(u32, 1), g_cmd_cnt);
 }
 
@@ -1394,7 +1394,7 @@ test "抗干扰: 坏帧里救出真帧" {
     const f = n.feed(&[_]u8{ 0xAF, 0x65, 0x05, 0x05, 0xAF, 0x24, 0x05, 0xAA, 0xBB, 0x00, 0x00 });
     try testing.expectEqual(@as(u32, 1), f);
     try testing.expectEqual(@as(u32, 1), g_cmd_cnt);
-    try expectFrame(Capture.slice(), "AF 65 05 01 00 45 FF");
+    try expectFrame(Capture.slice(), "AF 65 05 01 00 FF 45");
 }
 
 test "抗干扰: 声明长度超缓冲不吞后续真帧" {
@@ -1435,7 +1435,7 @@ test "抗干扰: 4 KB 噪声不误启动" {
     try testing.expectEqual(@as(usize, 0), Capture.len);
 
     // 噪声之后状态仍然干净
-    try testing.expectEqual(@as(u32, 1), n.feed(&[_]u8{ 0xAF, 0x65, 0x05, 0x01, 0x00, 0x45, 0xFF }));
+    try testing.expectEqual(@as(u32, 1), n.feed(&[_]u8{ 0xAF, 0x65, 0x05, 0x01, 0x00, 0xFF, 0x45 }));
     try testing.expectEqual(@as(u32, 1), g_cmd_cnt);
 }
 

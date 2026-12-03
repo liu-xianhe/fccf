@@ -126,9 +126,9 @@ module fccf_tx (
             cur_is_data = 1'b1;
         end
         else if (tx_cnt == r_off_crc)
-            cur_byte = crc_val[15:8];   // 协议：CRC 高字节先发
+            cur_byte = crc_val[7:0];    // 协议：CRC 低字节先发（小端）
         else
-            cur_byte = crc_val[7:0];
+            cur_byte = crc_val[15:8];
     end
 
     assign req_ready = (state == S_IDLE);

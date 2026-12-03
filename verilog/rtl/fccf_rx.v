@@ -74,7 +74,7 @@ module fccf_rx #(
     reg [3:0]  st;
     reg [15:0] pos;                 // 已存入 frame_buf 的字节数
     reg [31:0] need, value, data_len, user_size, len_size;
-    reg [7:0]  ctrl, crc_hi;
+    reg [7:0]  ctrl, crc_lo;
     reg [31:0] f_cmd, f_len;
     reg [23:0] f_dst, f_src;
     reg [15:0] data_start;
@@ -145,7 +145,7 @@ module fccf_rx #(
             else if (cb[6]) begin
                 st     <= ST_CRC;
                 need   <= 32'd2;
-                crc_hi <= 8'h00;
+                crc_lo <= 8'h00;
             end
             else
                 frame_done = 1'b1;
@@ -213,7 +213,7 @@ module fccf_rx #(
             user_size    <= 32'd0;
             len_size     <= 32'd0;
             ctrl         <= 8'h00;
-            crc_hi       <= 8'h00;
+            crc_lo       <= 8'h00;
             f_cmd        <= 32'd0;
             f_len        <= 32'd0;
             f_dst        <= 24'd0;
@@ -312,7 +312,7 @@ module fccf_rx #(
                                     user_size <= 32'd0;
                                     len_size  <= 32'd0;
                                     ctrl      <= 8'h00;
-                                    crc_hi    <= 8'h00;
+                                    crc_lo    <= 8'h00;
                                     f_cmd     <= 32'd0;
                                     f_dst     <= 24'd0;
                                     f_src     <= 24'd0;
@@ -391,7 +391,7 @@ module fccf_rx #(
                                     if (ctrl[6]) begin
                                         st     <= ST_CRC;
                                         need   <= 32'd2;
-                                        crc_hi <= 8'h00;
+                                        crc_lo <= 8'h00;
                                     end
                                     else
                                         frame_done = 1'b1;
@@ -402,11 +402,11 @@ module fccf_rx #(
 
                             ST_CRC: begin
                                 if (need == 32'd2) begin
-                                    crc_hi <= b;          // 线上第一个 CRC 字节 = 高字节
+                                    crc_lo <= b;          // 线上第一个 CRC 字节 = 低字节
                                     need   <= 32'd1;
                                 end
                                 else begin
-                                    if ({crc_hi, b} == crc_val)
+                                    if ({b, crc_lo} == crc_val) // 小端重组: {高, 低}
                                         frame_done = 1'b1;
                                     else begin
                                         fail_pending = 1'b1;
