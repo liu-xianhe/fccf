@@ -10,3 +10,8 @@
 zig-cache/
 zig-out/
 rust/target/
+
+# Verilog 仿真产物
+verilog/sim/*.vvp
+verilog/sim/*.vcd
+verilog/sim/*.log

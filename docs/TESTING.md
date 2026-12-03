@@ -1,7 +1,7 @@
 # 构建与测试
 
-三套实现（C / Zig / Rust）都不依赖第三方库，共用**同一组帧向量**，
-保证同一份输入在三种语言里编码出逐字节相同的帧。
+三套软件实现（C / Zig / Rust）都不依赖第三方库，共用**同一组帧向量**，
+保证同一份输入在三种语言里编码出逐字节相同的帧；Verilog IP 核额外把编码字节流与 C 编码器做 `diff`。
 
 > 下表中的路径均相对仓库根目录。
 
@@ -10,6 +10,7 @@
 | C | `c/src/fccf.c`、`c/src/crc.c` | `crc_test` 3 条 + `fccf_test` 141 条 | 144/144 通过 |
 | Zig | `zig/fccf.zig` | 36 个 `test` 块 | 36/36 通过 |
 | Rust | `rust/src/lib.rs` | 34 个 `#[test]` + 1 doctest | 35/35 通过 |
+| Verilog | `verilog/rtl/*.v` | `tb_fccf.v` 43 条断言 + 7 组 C↔RTL 向量 diff | 43/43 通过，diff 一致 |
 
 ---
 
@@ -21,6 +22,8 @@
 | make | 可选 | 没有 make 就直接调编译器（见下） |
 | Zig | 0.13 及以上 | 仅跑 Zig 实现时需要 |
 | Rust | 1.70 及以上 | `cargo test`；无外部依赖，可离线 |
+| Icarus Verilog | 支持 `-g2012` | `iverilog` + `vvp`，跑 RTL 仿真 |
+| zig cc | 同 C | 交叉验证时编译 `tb/gen_vectors.c`（本机无 gcc） |
 
 ---
 
@@ -89,6 +92,26 @@ test tests::encode_point_to_point_echo ... ok
 test result: ok. 11 passed; 0 failed
    Doc-tests fccf
 test result: ok. 1 passed; 0 failed
+```
+
+### 2.4 Verilog
+
+```bash
+./verilog/run.sh            # 编译 + 仿真 + C↔RTL 逐字节 diff
+./verilog/run.sh sim        # 只跑仿真
+./verilog/run.sh clean      # 清掉 sim/ 产物
+# 有 make 的环境：make -f verilog/Makefile all
+```
+
+脚本会依次：`iverilog -g2012` 编译 → `vvp` 跑 43 条断言（同时写 `verilog/sim/fccf.vcd`
+与 `verilog/sim/tx_vectors.log`）→ `zig cc` 编译 `gen_vectors.c` 生成 C 参考向量 →
+`diff -u` 比较两者。任一环节失败即非零退出，适合直接挂 CI。
+
+```
+==> [2/4] vvp 运行仿真
+=== FCCF Verilog testbench: 43 passed, 0 failed ===
+ALL PASS
+OK: C and RTL byte streams are identical
 ```
 
 ---
@@ -189,11 +212,23 @@ test result: ok. 1 passed; 0 failed
 `af_in_payload_does_not_split_frame`、`resync_disabled_has_no_salvage`、
 `crc_tail_not_fitting_invalidates_frame`
 
+### 3.5 Verilog（`verilog/tb/tb_fccf.v`，43 条）
+
+| 组 | 断言数 | 覆盖 |
+| --- | --- | --- |
+| RX-01 ~ RX-10 | 14 | README 全部帧向量、CRC 对错、主从地址、裸数据、2 字节指令、`AF 00` 静默、一包两帧 |
+| RX-11 ~ RX-19 | 14 | 严格模式、4 KB 伪随机噪声、超长声明不吞真帧、坏帧救真帧 / 关闭救帧、半帧静默超时、地址过滤、12 字节缓冲下 CRC 无处安放 |
+| TX-01 ~ TX-07 | 7 | 7 组编码请求（自动宽度、prefix、地址、CRC），字节流 dump 给 C diff |
+| LOOP-01 ~ LOOP-02 | 4 | TX 输出回灌 RX：裸数据帧一致、数据域含 `AF` 仍解析为单帧 |
+
+`tb/tb_fccf.v` 另实例化一个 `RX_BUF_SIZE=12` 的 `fccf_rx`，专门覆盖「字段收齐但帧尾 CRC 放不下」
+这条在软件里曾导致越界移位的路径。
+
 ---
 
 ## 4. 共用帧向量
 
-三套实现的编码断言都引用下表，改动协议时必须三处同步。
+三套软件实现与 Verilog 编码器的断言都引用下表，改动协议时必须四处同步。
 
 | 场景 | 字节 | 备注 |
 | --- | --- | --- |
@@ -309,6 +344,7 @@ TEST(cmd_cnt == 0);
 - run: make -C c/test run
 - run: zig test zig/fccf.zig
 - run: cd rust && cargo test --offline
+- run: ./verilog/run.sh
 ```
 
 C 侧不依赖 make 时可用：
@@ -320,3 +356,5 @@ cc -std=c99 -Wall -Wextra -Werror -I../src fccf_test.c ../src/fccf.c ../src/crc.
 ```
 
 加上 `-Werror` 可以在 CI 里把警告当错误，防止新增未使用变量之类的问题。
+Verilog 侧 `iverilog -Wall` 会在 testbench 有隐式线网时告警，`run.sh` 用 `grep ALL PASS`
+兜底判定，不会把告警当失败但也不会漏掉断言失败。

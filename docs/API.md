@@ -1,11 +1,13 @@
 # FCCF API 参考
 
-对应协议 **v0.3**、接口 **v0.4**，实现见 `c/src/fccf.h`、`zig/fccf.zig`、`rust/src/lib.rs`。
-三套实现语义一致，编码结果逐字节相同，可按项目语言任选其一。
+对应协议 **v0.3**、软件接口 **v0.4.2**，实现见 `c/src/fccf.h`、`zig/fccf.zig`、`rust/src/lib.rs`。
+三套软件实现语义一致，编码结果逐字节相同，可按项目语言任选其一。
+**Verilog IP 核**（[verilog/README.md](../verilog/README.md)）只做帧编解码，不含事务层，接口是 `valid/ready` 字节流。
 
 - 帧格式、控制位、错误码定义见 [README](../README.md)
 - 构建与测试见 [TESTING.md](TESTING.md)
-- 按语言分开的接口说明：[c/README.md](../c/README.md) · [zig/README.md](../zig/README.md) · [rust/README.md](../rust/README.md)
+- 按语言分开的接口说明：[c/README.md](../c/README.md) · [zig/README.md](../zig/README.md) ·
+  [rust/README.md](../rust/README.md) · [verilog/README.md](../verilog/README.md)
 
 ---
 

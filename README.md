@@ -1,13 +1,14 @@
 # FCCF
 
-轻量级、可裁剪的串行帧通信协议，提供 C99 / Zig / Rust 三套等价实现。
+轻量级、可裁剪的串行帧通信协议，提供 C99 / Zig / Rust 三套等价软件实现，以及可综合的 Verilog IP 核。
 
 面向 UART / SPI 这类**没有成帧能力**的低速裸字节流接口，用最少的字节把「地址 + 指令 + 数据」打包成一帧，
 并通过可变宽度的控制字节，让简单的场景（心跳包 2 字节）和复杂场景（3 字节地址 + 4 字节指令）共用同一套格式。
 
 适用于 FPGA / MCU / MPU / PC，接收端为逐字节状态机，天然支持数据流（分包到达）解析。
 
-> 项目状态：协议、编码器、解码器、主从事务均已完成，C / Zig / Rust 三套实现通过同一组帧向量；
+> 项目状态：协议、编码器、解码器、主从事务均已完成；C / Zig / Rust 三套软件实现与 Verilog IP 核
+> 通过同一组帧向量，RTL 编码器与 C 编码器逐字节 diff 一致；
 > 剩余联调与硬件实测项见 [已知问题与路线图](#已知问题与路线图)。
 > 帧格式为 **v0.3**、接口/行为为 **v0.4.2**（按指令号绑定 + 三档发送 + 抗干扰加固），与 v0.1 不兼容，见[变更记录](#变更记录)。
 
@@ -29,6 +30,7 @@
 - [API](#api)
 - [目录结构](#目录结构)
 - [构建与测试](#构建与测试)
+- [Verilog IP 核（verilog/README.md）](verilog/README.md)
 - [API 参考（docs/API.md）](docs/API.md)
 - [构建与测试文档（docs/TESTING.md）](docs/TESTING.md)
 - [已知问题与路线图](#已知问题与路线图)
@@ -131,7 +133,7 @@
 
 | 值 | 二进制 | 含义 |
 | --- | --- | --- |
-| `0x00` | `0000 0000` | 空帧（心跳），无地址/指令/数据/校验 |
+| `0x00` | `0000 0000` | **保留的无效控制字**：接收端静默丢弃；空心跳改用 `AF 24 05` |
 | `0x04` | `0000 0100` | 1 字节指令，无地址、无数据、无校验 |
 | `0x08` | `0000 1000` | 2 字节指令（如 `"OK"`），无校验 |
 | `0x24` | `0010 0100` | 1 字节指令 + 回显（请求） |
@@ -686,9 +688,13 @@ fccf_poll(&node, now_ms());                /* 1 ms 一次, 驱动超时重发与
 不读也不改节点状态。C `fccf_frame_len`（返回 `-1` 表示未知）、
 Zig `fccf.frameLen`（`?usize`）、Rust `fccf::frame_len`（`Option<usize>`），三者行为一致。
 
+以上是软件事务层 API；**[Verilog IP 核](verilog/README.md)** 只做帧编解码（不含回调绑定、超时重发与去重），
+用 `valid/ready` 字节流接口，行为与 `rx_byte` / `fccf_encode` 对齐。
+
 完整接口说明——配置字段含义、返回值表、绑定查找规则、各语言完整示例、集成检查清单——
 见 **[docs/API.md](docs/API.md)**。按语言分开的说明在同目录：
-[c/README.md](c/README.md) · [zig/README.md](zig/README.md) · [rust/README.md](rust/README.md)。
+[c/README.md](c/README.md) · [zig/README.md](zig/README.md) · [rust/README.md](rust/README.md) ·
+[verilog/README.md](verilog/README.md)。
 
 ## 目录结构
 
@@ -705,40 +711,56 @@ fccf/
 │       ├── makefile
 │       ├── test.h        断言宏 + 失败计数
 │       ├── crc_test.c    CRC 单测（3 条）
-│       └── fccf_test.c   协议 / 绑定 / 事务 / 帧长断言（91 条）
+│       └── fccf_test.c   协议 / 绑定 / 事务 / 帧长 / 抗干扰断言（141 条）
 ├── zig/
 │   ├── README.md         Zig 接口说明与最小示例
-│   └── fccf.zig          Zig 版实现（24 条测试）
+│   └── fccf.zig          Zig 版实现（36 条测试）
 ├── rust/
 │   ├── README.md         Rust 接口说明与最小示例
 │   ├── Cargo.toml
-│   └── src/lib.rs        Rust 版实现（22 条测试 + doctest）
+│   └── src/lib.rs        Rust 版实现（34 条测试 + doctest）
+├── verilog/
+│   ├── README.md         IP 核接口 / 参数 / 集成说明
+│   ├── Makefile / run.sh 编译、仿真、C↔RTL 向量 diff
+│   ├── rtl/
+│   │   ├── fccf_defs.vh  控制位 / 错误码宏
+│   │   ├── fccf_crc16.v  CRC16-MODBUS 逐字节累加器
+│   │   ├── fccf_tx.v     帧编码器
+│   │   ├── fccf_rx.v     帧解析器（含重同步 / 静默超时 / 统计）
+│   │   └── fccf_top.v    顶层封装
+│   └── tb/
+│       ├── tb_fccf.v     43 条断言的 testbench
+│       └── gen_vectors.c C 侧参考向量生成器
 ├── docs/
-│   ├── API.md            三语言接口参考：配置 / 回调 / 发送 / 驱动 / 集成约束
+│   ├── API.md            C/Zig/Rust 接口参考：配置 / 回调 / 发送 / 驱动 / 集成约束
 │   └── TESTING.md        构建、运行、用例清单、向量表、排错
 └── README.md
 ```
 
 ## 构建与测试
 
-三套实现都不依赖第三方库，共用**同一组帧向量**，跨语言编码结果逐字节一致。
+三套软件实现都不依赖第三方库，共用**同一组帧向量**，跨语言编码结果逐字节一致；
+Verilog IP 核用 `iverilog` 仿真，并把编码字节流与 C 编码器做 `diff`。
 
 ```bash
 make -C c/test run        # C（gcc / clang / zig cc 任一；无 make 见文档）
 zig test zig/fccf.zig     # Zig
 cd rust && cargo test     # Rust
+./verilog/run.sh          # Verilog：43 条断言 + C↔RTL 逐字节 diff
 ```
 
 当前结果：
 
 | 实现 | 用例 | 结果 |
 | --- | --- | --- |
-| C | `crc_test` 3 条 + `fccf_test` 91 条 | 全部通过 |
-| Zig | 24 条 | 全部通过 |
-| Rust | 22 条 + 1 doctest | 全部通过 |
+| C | `crc_test` 3 条 + `fccf_test` 141 条 | 144/144 通过 |
+| Zig | 36 条 | 36/36 通过 |
+| Rust | 34 条 + 1 doctest | 35/35 通过 |
+| Verilog | `tb_fccf.v` 43 条 + 7 组向量 diff | 43/43 通过，diff 一致 |
 
 无 make 时的编译命令、逐条用例清单、共用向量表、常见失败排查与 CI 配置见
-**[docs/TESTING.md](docs/TESTING.md)**。
+**[docs/TESTING.md](docs/TESTING.md)**；IP 核的接口表、参数换算与集成约束见
+**[verilog/README.md](verilog/README.md)**。
 
 ## 已知问题与路线图
 
@@ -753,6 +775,8 @@ cd rust && cargo test     # Rust
 - [x] 主机事务：应答配对、10 ms × 4 次重发（50 ms 预算）
 - [x] v0.4.1 抗干扰：长度预判、坏帧重同步、半帧静默超时、严格模式、重入保护、噪声统计
 - [x] v0.4.2 鲁棒性：`0x00` 定为无效控制字（`AF 00` 静默丢弃）、`resync_tries` 可关救帧、数据域 `0xAF` 语义明确
+- [x] v0.4.3 可综合 Verilog IP 核：帧编解码 + CRC + 抗干扰，43 条仿真断言，与 C 编码器逐字节一致
+- [ ] FPGA 综合 / 时序收敛与上板联调（IP 核目前只做到 RTL 仿真）
 - [ ] 主从多节点联调，响应时间实测（目标 ≤ 3 ms，须小于 `FCCF_TIMEOUT_MS`）
 - [ ] 跨语言互发联调（C ↔ Zig ↔ Rust 对跑一条链路）
 - [ ] 多字节字段（2 / 4 字节指令与长度）的边界用例
@@ -768,6 +792,19 @@ cd rust && cargo test     # Rust
 5. 主机在等待应答期间不产生应答帧（单工事务模型），双向同时收发的场景需上层拆分。
 
 ## 变更记录
+
+### v0.4.3（Verilog IP 核，帧格式与软件行为均不变）
+
+新增 `verilog/` 可综合 RTL，与 C v0.4.2 行为对齐：
+
+- `fccf_crc16_acc`：CRC16-MODBUS 逐字节 LFSR，单周期完成；帧尾按 `{crc[15:8], crc[7:0]}` 写出（高字节先发）。
+- `fccf_tx`：帧描述 + 数据流 → 字节流，字段宽度自动选最小，支持地址、回显、prefix 错误码与 CRC。
+- `fccf_rx`：字节流 → 帧描述 + 数据流，整帧缓冲后校验再输出；含无效控制字静默丢弃、
+  长度预判 fail-fast、严格模式、坏帧重同步、半帧静默超时、地址过滤与四项统计。
+- `fccf_top`：RX + TX 顶层封装，单时钟域，无三态 / 无块 RAM / 无乘除法器。
+- 不含事务层（回调绑定、10 ms×4 重发、去重、自动应答）；这部分留给上层逻辑或 MCU 软件。
+- `tb_fccf.v` 43 条断言全通过；`tb/gen_vectors.c` 用 C 公开 API 生成 7 组参考帧，
+  与 testbench dump 的字节流 `diff` 完全一致。运行方式见 [verilog/README.md](verilog/README.md)。
 
 ### v0.4.2（鲁棒性，帧格式不变）
 
@@ -800,7 +837,7 @@ cd rust && cargo test     # Rust
 - **初始化校验**：`tx_cap` / `rx_cap` 小于最短帧（`FCCF_TX_MIN` / `FCCF_RX_MIN`）直接拒绝；
   `dup_buf` 只配一半视为不去重。
 - 位级行为三语言一致：C 118 条、Zig 31 条、Rust 29 条断言，新增噪声/重同步/静默超时/重入/统计用例。
-  （v0.4.2 后为 C 141、Zig 36、Rust 34。）
+  （v0.4.2 后为 C 141、Zig 36、Rust 34；v0.4.3 再加 Verilog 43 条仿真断言。）
 
 ### v0.4（接口，帧格式不变）
 
