@@ -6,6 +6,7 @@
  * 协议规定所有多字节字段(含 CRC)一律小端, 编码处用 put_le(..., 2) 写出,
  * 因此帧尾线上顺序为 37 4B / 24 00 —— 与 Modbus RTU 的低字节先发一致。
  */
+#if FCCF_FEAT_CRC16
 static const uint8_t auchCRCHi[256] = {
     0x00, 0xC1, 0x81, 0x40, 0x01, 0xC0, 0x80, 0x41, 0x01, 0xC0, 0x80, 0x41, 0x00, 0xC1, 0x81,
     0x40, 0x01, 0xC0, 0x80, 0x41, 0x00, 0xC1, 0x81, 0x40, 0x00, 0xC1, 0x81, 0x40, 0x01, 0xC0,
@@ -62,6 +63,9 @@ uint16_t ModBusCRC16(const uint8_t *data, uint32_t len)
     return (uint16_t)(((uint16_t)lo << 8) | hi);
 }
 
+#endif /* FCCF_FEAT_CRC16 */
+
+#if FCCF_FEAT_CRC32
 /* CRC-32/ISO-HDLC (zlib 兼容), 逐位反射实现, 不占 1 KB 表.
  * poly 0xEDB88320, init 0xFFFFFFFF, xorout 0xFFFFFFFF.
  * 覆盖范围与 CRC16 相同: 校验字段之前的全部字节。 */
@@ -78,3 +82,4 @@ uint32_t Crc32ISOHDLC(const uint8_t *data, uint32_t len)
     }
     return crc ^ 0xFFFFFFFFu;
 }
+#endif /* FCCF_FEAT_CRC32 */

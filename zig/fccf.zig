@@ -47,6 +47,16 @@ pub const addr_reserved: u32 = 0xFFFF;
 pub const crc16_bytes: u32 = 2;
 pub const crc32_bytes: u32 = 4;
 
+/// 功能裁剪开关（编译期 comptime 常量，false 时相关代码被编译器剔除）。
+/// 与 C 的 FCCF_FEAT_* 一一对应；默认全开保持 v0.5 行为。
+/// 修改这些常量即可裁剪；被裁功能收到对应控制位时上报 Err.unsupported。
+pub const feat_addr: bool = true;
+pub const feat_src: bool = true;
+pub const feat_echo: bool = true;
+pub const feat_crc16: bool = true;
+pub const feat_crc32: bool = true;
+pub const feat_long: bool = true;
+
 /// 绑定表容量（编译期固定，无动态分配）
 pub const cmd_slots: usize = 12;
 pub const err_slots: usize = 6;
@@ -79,6 +89,7 @@ pub const Error = error{
     NoSpace,
     TxBusy,
     NoWrite,
+    Disabled, // 请求了被裁剪掉的功能
 };
 
 /// "OK" / "ER" 的小端数值
@@ -106,6 +117,7 @@ pub const Stats = struct {
     bad: u32 = 0, // 结构或 CRC 错误被丢弃的候选帧
     drop: u32 = 0, // 超长(声明长度超出接收缓冲) / 半帧静默超时
     resync: u32 = 0, // 坏帧内部重新找到帧头的次数
+    unsupported: u32 = 0, // 收到被裁剪功能控制位而丢弃的帧
 };
 
 pub const WriteFn = *const fn (ctx: ?*anyopaque, bytes: []const u8) void;
@@ -155,7 +167,7 @@ const ErrBind = struct {
 
 const State = enum { head, ctrl, dst, src, user, len, data, crc, done };
 
-const Step = enum { more, frame, fail, over };
+const Step = enum { more, frame, fail, over, unsupported };
 
 // ---------------- 工具 ----------------
 
@@ -214,6 +226,40 @@ fn rxCrcBytes(self: *const Node) u32 {
     return if (self.ctrl & ctrl_crc != 0) crcBytes(self.len_size) else 0;
 }
 
+/// 发送侧实际可用的校验字节数: 被裁剪的校验模式降级为 0
+fn txCrcBytes(ls: u32) u32 {
+    if (ls == 4) {
+        return if (feat_crc32 and feat_long) crc32_bytes else 0;
+    }
+    return if (feat_crc16) crc16_bytes else 0;
+}
+
+/// 去重指纹: 按编译进去的校验函数选, 都不在时用 FNV-1a
+fn frameFp(data: []const u8) u32 {
+    if (feat_crc32) return crc32(data);
+    if (feat_crc16) return crc16(data);
+    var h: u32 = 2166136261;
+    for (data) |b| {
+        h ^= b;
+        h *%= 16777619;
+    }
+    return h;
+}
+
+/// 控制字是否触碰被裁剪掉的功能: 是则 true (触发 Err.unsupported)
+fn unsupportedFeature(cb: u8) bool {
+    const ls = widthBytes((cb & 3) >> len_pos);
+    if (!feat_addr and cb & ctrl_addr_en != 0) return true;
+    if (!feat_src and cb & ctrl_m_s != 0) return true;
+    if (!feat_echo and cb & ctrl_echo != 0) return true;
+    if (!feat_long and ls == 4) return true;
+    if (cb & ctrl_crc != 0) {
+        if (ls == 4 and !feat_crc32) return true;
+        if (ls != 4 and !feat_crc16) return true;
+    }
+    return false;
+}
+
 /// 已收到 `bytes` 这个前缀时，整帧一共该有多少字节（含帧头与 CRC）。
 /// 信息还不够（长度域都没收全）、帧头不对、或字段非法时返回 null。
 ///
@@ -222,6 +268,7 @@ fn rxCrcBytes(self: *const Node) u32 {
 pub fn frameLen(bytes: []const u8) ?usize {
     if (bytes.len < 2 or bytes[0] != head_flag) return null;
     const cb = bytes[1];
+    if (unsupportedFeature(cb)) return null;
     const us: usize = @intCast(widthBytes(@intCast((cb & (3 << user_pos)) >> user_pos)));
     const ls: usize = @intCast(widthBytes(@intCast((cb & (3 << len_pos)) >> len_pos)));
     var need: usize = 2;
@@ -325,6 +372,7 @@ pub const Node = struct {
         if (n.cfg.timeout == 0) n.cfg.timeout = timeout_ms;
         if (n.cfg.retry_budget == 0) n.cfg.retry_budget = retry_budget_ms;
         if (n.cfg.retry_budget < n.cfg.timeout) n.cfg.retry_budget = n.cfg.timeout;
+        if (!feat_crc16 and !feat_crc32) n.cfg.crc = false; // 两种校验都被裁剪
         if (!n.cfg.crc) n.cfg.require_crc = false; // 本机不校验时严格模式无从谈起
         return n;
     }
@@ -423,22 +471,30 @@ pub const Node = struct {
         prefix: ?u8,
         data: []const u8,
     ) Error!u32 {
+        var eff_addr = addr_en;
+        var eff_src = with_src;
+        var eff_echo = echo;
+        if (!feat_addr) eff_addr = false;
+        if (!feat_src) eff_src = false;
+        if (!feat_echo) eff_echo = false;
+
         const ulen: u32 = @intCast(data.len + @as(usize, if (prefix != null) 1 else 0));
         const uc = widthCode(cmd);
         const lc = widthCode(ulen);
         const us = widthBytes(uc);
         const ls = widthBytes(lc);
-        const total: u32 = 2 + @as(u32, if (addr_en) addr_bytes else 0) +
-            @as(u32, if (with_src) addr_bytes else 0) + us + ls + ulen +
-            @as(u32, if (self.cfg.crc) crcBytes(ls) else 0);
+        if (!feat_long and ls == 4) return Error.Disabled;
+        const crc_n: u32 = if (self.cfg.crc) txCrcBytes(ls) else 0;
+        const total: u32 = 2 + @as(u32, if (eff_addr) addr_bytes else 0) +
+            @as(u32, if (eff_src) addr_bytes else 0) + us + ls + ulen + crc_n;
 
         if (total > self.cfg.tx_buf.len) return Error.NoSpace;
 
         var ctrl: u8 = 0;
-        if (with_src) ctrl |= ctrl_m_s;
-        if (self.cfg.crc) ctrl |= ctrl_crc;
-        if (echo and cmd != 0) ctrl |= ctrl_echo;
-        if (addr_en) ctrl |= ctrl_addr_en;
+        if (eff_src) ctrl |= ctrl_m_s;
+        if (crc_n != 0) ctrl |= ctrl_crc;
+        if (eff_echo and cmd != 0) ctrl |= ctrl_echo;
+        if (eff_addr) ctrl |= ctrl_addr_en;
         ctrl |= @as(u8, @intCast(uc)) << user_pos;
         ctrl |= @as(u8, @intCast(lc)) << len_pos;
 
@@ -448,11 +504,11 @@ pub const Node = struct {
         i += 1;
         p[i] = ctrl;
         i += 1;
-        if (addr_en) {
+        if (eff_addr) {
             putLe(p[i..], dst, addr_bytes);
             i += addr_bytes;
         }
-        if (with_src) {
+        if (eff_src) {
             putLe(p[i..], src, addr_bytes);
             i += addr_bytes;
         }
@@ -472,15 +528,14 @@ pub const Node = struct {
             @memcpy(p[i .. i + data.len], data);
             i += @intCast(data.len);
         }
-        if (self.cfg.crc) {
+        if (crc_n != 0) {
             // 覆盖范围：校验字段之前的全部字节
             if (ls == 4) {
                 putLe(p[i..], crc32(p[0..i]), crc32_bytes);
-                i += crc32_bytes;
             } else {
                 putLe(p[i..], crc16(p[0..i]), crc16_bytes);
-                i += crc16_bytes;
             }
+            i += crc_n;
         }
         return i;
     }
@@ -598,6 +653,11 @@ pub const Node = struct {
                 if (b == 0) {
                     self.rxReset();
                     return .more;
+                }
+                // 功能裁剪: 控制字请求了编译期关闭的功能 -> 不支持, 直接丢弃
+                if (unsupportedFeature(b)) {
+                    self.rxReset();
+                    return .unsupported;
                 }
                 // 严格模式：无校验的候选帧一律不认
                 if (self.cfg.require_crc and b & ctrl_crc == 0) return .fail;
@@ -849,7 +909,7 @@ pub const Node = struct {
         var f = self.frame;
         const addr_en = self.ctrl & ctrl_addr_en != 0;
         const crc_len: u32 = self.pos - rxCrcBytes(self);
-        const fp = crc32(self.cfg.rx_buf[0..crc_len]); // 去重指纹，与帧校验宽度无关
+        const fp = frameFp(self.cfg.rx_buf[0..crc_len]); // 去重指纹，与帧校验宽度无关
 
         if (addr_en and f.dst != self.cfg.addr) return;
 
@@ -906,6 +966,11 @@ pub const Node = struct {
                 break :blk true;
             },
             .more => false,
+            .unsupported => blk: {
+                self.stat.unsupported += 1;
+                self.emitError(Err.unsupported);
+                break :blk false;
+            },
             else => |s| blk: {
                 if (s == .over) self.stat.drop += 1 else self.stat.bad += 1;
                 const rescued = self.rxResync();
@@ -931,6 +996,13 @@ pub const Node = struct {
                     frames += 1;
                 },
                 .more => {},
+                .unsupported => {
+                    self.stat.unsupported += 1;
+                    if (!reported) {
+                        reported = true;
+                        self.emitError(Err.unsupported);
+                    }
+                },
                 else => |s| {
                     if (s == .over) self.stat.drop += 1 else self.stat.bad += 1;
                     frames += self.rxResync();

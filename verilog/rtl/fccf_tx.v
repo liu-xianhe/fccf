@@ -10,7 +10,15 @@
 //
 // 字节流接口是 valid/ready：只有 dout_valid && dout_ready 才算发出一个字节。
 // 数据区直接把 din 透传到 dout，因此 din 必须与 dout 同拍握手。
-module fccf_tx (
+module fccf_tx #(
+    // 功能裁剪: 0 = 关闭。关闭后对应字段/控制位不生成；CRC 累加器按开关例化。
+    parameter integer ENABLE_ADDR  = 1,
+    parameter integer ENABLE_SRC   = 1,
+    parameter integer ENABLE_ECHO  = 1,
+    parameter integer ENABLE_CRC16 = 1,
+    parameter integer ENABLE_CRC32 = 1,
+    parameter integer ENABLE_LONG  = 1
+)(
     input  wire        clk,
     input  wire        rst_n,
 
@@ -68,14 +76,24 @@ module fccf_tx (
     assign crc_restart = byte_taken && (tx_cnt == 32'd0);
     assign crc_din     = cur_byte;
 
-    fccf_crc16_acc u_crc16 (
-        .clk(clk), .rst_n(rst_n),
-        .en(crc_en), .restart(crc_restart), .din(crc_din), .crc(crc16_val)
-    );
-    fccf_crc32_acc u_crc32 (
-        .clk(clk), .rst_n(rst_n),
-        .en(crc_en), .restart(crc_restart), .din(crc_din), .crc(crc32_val)
-    );
+    generate
+        if (ENABLE_CRC16) begin : g_crc16
+            fccf_crc16_acc u_crc16 (
+                .clk(clk), .rst_n(rst_n),
+                .en(crc_en), .restart(crc_restart), .din(crc_din), .crc(crc16_val)
+            );
+        end else begin : g_no_crc16
+            assign crc16_val = 16'h0000;
+        end
+        if (ENABLE_CRC32) begin : g_crc32
+            fccf_crc32_acc u_crc32 (
+                .clk(clk), .rst_n(rst_n),
+                .en(crc_en), .restart(crc_restart), .din(crc_din), .crc(crc32_val)
+            );
+        end else begin : g_no_crc32
+            assign crc32_val = 32'h0000;
+        end
+    endgenerate
 
     // 值 -> 宽度编码；编码 3 表示 4 字节
     function [1:0] width_code;
@@ -159,6 +177,7 @@ module fccf_tx (
     reg [1:0]  uc_t, lc_t;
     reg [7:0]  ctrl_t;
     reg [31:0] off_src_t, off_cmd_t, off_len_t, off_body_t, off_crc_t, frame_len_t;
+    reg        eff_addr, eff_src, eff_echo, eff_crc; // 裁剪降级后的有效标志
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -196,29 +215,38 @@ module fccf_tx (
                         us_t   = width_bytes(uc_t);
                         ls_t   = width_bytes(lc_t);
 
+                        // TX 降级：被裁剪的功能不生成对应控制位/字段
+                        eff_addr = req_addr_en  && ENABLE_ADDR;
+                        eff_src  = req_with_src && ENABLE_SRC;
+                        eff_echo = req_echo     && ENABLE_ECHO;
+                        // 4 字节长度被裁剪时该帧无法编码：长度按 2 字节上限处理（上层约束）
+                        eff_crc  = req_crc_en &&
+                                   ((ls_t == 32'd4) ? (ENABLE_CRC32 && ENABLE_LONG)
+                                                    : ENABLE_CRC16);
+
                         ctrl_t = 8'h00;
-                        if (req_with_src)   ctrl_t = ctrl_t | `FCCF_CTRL_M_S;
-                        if (req_crc_en)     ctrl_t = ctrl_t | `FCCF_CTRL_CRC;
-                        if (req_echo && req_cmd != 32'd0) ctrl_t = ctrl_t | `FCCF_CTRL_ECHO;
-                        if (req_addr_en)    ctrl_t = ctrl_t | `FCCF_CTRL_ADDR_EN;
+                        if (eff_src)  ctrl_t = ctrl_t | `FCCF_CTRL_M_S;
+                        if (eff_crc)  ctrl_t = ctrl_t | `FCCF_CTRL_CRC;
+                        if (eff_echo && req_cmd != 32'd0) ctrl_t = ctrl_t | `FCCF_CTRL_ECHO;
+                        if (eff_addr) ctrl_t = ctrl_t | `FCCF_CTRL_ADDR_EN;
                         ctrl_t = ctrl_t | ({6'd0, uc_t} << 2) | {6'd0, lc_t};
 
                         // 长度字段 4 字节 -> CRC32（4 字节），否则 CRC16（2 字节）
                         crc_bytes_t = (ls_t == 32'd4) ? `FCCF_CRC32_BYTES : `FCCF_CRC16_BYTES;
 
-                        off_src_t   = 32'd2 + (req_addr_en  ? `FCCF_ADDR_BYTES : 32'd0);
-                        off_cmd_t   = off_src_t + (req_with_src ? `FCCF_ADDR_BYTES : 32'd0);
+                        off_src_t   = 32'd2 + (eff_addr ? `FCCF_ADDR_BYTES : 32'd0);
+                        off_cmd_t   = off_src_t + (eff_src ? `FCCF_ADDR_BYTES : 32'd0);
                         off_len_t   = off_cmd_t + us_t;
                         off_body_t  = off_len_t + ls_t;
                         off_crc_t   = off_body_t + ulen_t;
-                        frame_len_t = off_crc_t + (req_crc_en ? crc_bytes_t : 32'd0);
+                        frame_len_t = off_crc_t + (eff_crc ? crc_bytes_t : 32'd0);
 
                         r_dst        <= req_dst;
                         r_src        <= req_src;
-                        r_addr_en    <= req_addr_en;
-                        r_with_src   <= req_with_src;
-                        r_echo       <= req_echo;
-                        r_crc_en     <= req_crc_en;
+                        r_addr_en    <= eff_addr;
+                        r_with_src   <= eff_src;
+                        r_echo       <= eff_echo;
+                        r_crc_en     <= eff_crc;
                         r_prefix_en  <= req_prefix_en;
                         r_prefix     <= req_prefix;
                         r_cmd        <= req_cmd;

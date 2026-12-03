@@ -1,9 +1,11 @@
-"""FCCF v0.4.4 协议的 Python 实现（仅依赖标准库）。
+"""FCCF v0.5 协议的 Python 实现（仅依赖标准库）。
 
-与 C / Zig / Rust 版行为一致：可变长控制字节、3 字节地址、指令回显、
+与 C / Zig / Rust 版全开配置行为一致：可变长控制字节、2 字节地址、指令回显、
 长度字段 4 字节时用 CRC32-ISO-HDLC（否则 CRC16-Modbus）、全字段小端、
 10 ms 单轮超时 / 50 ms 事务预算、从机去重、
 噪声防护与抗干扰统计。
+
+Python 版始终启用全部功能，不提供 C/Zig/Rust/Verilog 那种编译期功能裁剪。
 
 最小示例::
 
@@ -151,6 +153,11 @@ def crc32(data: BytesLike) -> int:
 def _crc_bytes(len_size: int) -> int:
     """帧尾校验宽度：长度字段 4 字节 -> CRC32，否则 CRC16。"""
     return CRC32_BYTES if len_size == 4 else CRC16_BYTES
+
+
+def _frame_fp(data: bytes) -> int:
+    """去重指纹：固定用 CRC32（与 C / Zig / Rust 全开配置一致）。"""
+    return crc32(data)
 
 
 def _put_le(buf: bytearray, offset: int, value: int, nbytes: int) -> None:
@@ -432,16 +439,15 @@ class Node:
         lc = _width_code(ulen)
         us = _width_bytes(uc)
         ls = _width_bytes(lc)
-        total = 2 + (ADDR_BYTES if addr_en else 0) + (ADDR_BYTES if with_src else 0) + us + ls + ulen
-        if self.cfg.crc:
-            total += _crc_bytes(ls)
+        crc_n = _crc_bytes(ls) if self.cfg.crc else 0
+        total = 2 + (ADDR_BYTES if addr_en else 0) + (ADDR_BYTES if with_src else 0) + us + ls + ulen + crc_n
         if total > self.cfg.tx_cap:
             return 0
 
         ctrl = 0
         if with_src:
             ctrl |= CTRL_M_S
-        if self.cfg.crc:
+        if crc_n:
             ctrl |= CTRL_CRC
         if echo and cmd != 0:
             ctrl |= CTRL_ECHO
@@ -471,11 +477,10 @@ class Node:
         if data:
             p[i:i + len(data)] = data
             i += len(data)
-        if self.cfg.crc:
+        if crc_n:
             # 覆盖范围：校验字段之前的全部字节
-            nb = _crc_bytes(ls)
-            _put_le(p, i, crc32(p[:i]) if ls == 4 else crc16(p[:i]), nb)
-            i += nb
+            _put_le(p, i, crc32(p[:i]) if ls == 4 else crc16(p[:i]), crc_n)
+            i += crc_n
         return i
 
     # ---------------- 发送 ----------------
@@ -783,7 +788,7 @@ class Node:
         f = self.frame
         addr_en = bool(self.ctrl & CTRL_ADDR_EN)
         crc_len = self.pos - self._rx_crc_bytes()
-        fp = crc32(self.rx_buf[:crc_len])  # 去重指纹，与帧校验宽度无关
+        fp = _frame_fp(bytes(self.rx_buf[:crc_len]))  # 去重指纹，与帧校验宽度无关
 
         if addr_en and f.dst != self.cfg.addr:
             return  # 不是发给本机的，静默丢弃

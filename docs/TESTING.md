@@ -7,11 +7,11 @@
 
 | 实现 | 源文件 | 用例 | 当前结果 |
 | --- | --- | --- | --- |
-| C | `c/src/fccf.c`、`c/src/crc.c` | `crc_test` 6 条 + `fccf_test` 156 条 | 162/162 通过 |
-| Zig | `zig/fccf.zig` | 38 个 `test` 块 | 38/38 通过 |
-| Rust | `rust/src/lib.rs` | 36 个 `#[test]` + 1 doctest | 37/37 通过 |
+| C | `c/src/fccf.c`、`c/src/crc.c` | `crc_test` 6 + `fccf_test` 156 + `trim_test` 多组合 | 162/162 通过 + 裁剪组合全通过 |
+| Zig | `zig/fccf.zig` | 38 个 `test` 块（裁剪另测） | 38/38 通过 |
+| Rust | `rust/src/lib.rs` | 36 个 `#[test]` + 1 doctest | 37/37 通过（裁剪组合另测） |
 | Python | `python/fccf.py` | `python/test_fccf.py` 47 条 | 47/47 通过 |
-| Verilog | `verilog/rtl/*.v` | `tb_fccf.v` 49 条断言 + 8 组 C↔RTL 向量 diff | 49/49 通过，diff 一致 |
+| Verilog | `verilog/rtl/*.v` | `tb_fccf.v` 49 + `tb_trim.v` 12 条断言 + 8 组 diff | 61/61 通过，diff 一致 |
 
 ---
 
@@ -44,6 +44,12 @@ cc -std=c99 -Wall -Wextra -I../src crc_test.c ../src/crc.c -o crc_test
 cc -std=c99 -Wall -Wextra -I../src fccf_test.c ../src/fccf.c ../src/crc.c -o fccf_test
 ./crc_test
 ./fccf_test
+
+# 功能裁剪专项：用 -D 覆盖开关，多组合编译运行
+cc -std=c99 -Wall -Wextra -DFCCF_FEAT_ADDR=0 -I../src trim_test.c ../src/fccf.c ../src/crc.c -o trim_test
+./trim_test
+cc -std=c99 -Wall -Wextra -DFCCF_FEAT_CRC16=0 -DFCCF_FEAT_CRC32=0 -I../src trim_test.c ../src/fccf.c ../src/crc.c -o trim_test
+./trim_test
 ```
 
 输出形如：
@@ -119,22 +125,54 @@ python3 -m unittest -v test_fccf
 # 有 make 的环境：make -f verilog/Makefile all
 ```
 
-脚本会依次：`iverilog -g2012` 编译 → `vvp` 跑 43 条断言（同时写 `verilog/sim/fccf.vcd`
+脚本会依次：`iverilog -g2012` 编译 → `vvp` 跑 49 条断言 + 12 条裁剪断言（同时写 `verilog/sim/fccf.vcd`
 与 `verilog/sim/tx_vectors.log`）→ `zig cc` 编译 `gen_vectors.c` 生成 C 参考向量 →
 `diff -u` 比较两者。任一环节失败即非零退出，适合直接挂 CI。
 
 ```
-==> [2/4] vvp 运行仿真
-=== FCCF Verilog testbench: 43 passed, 0 failed ===
+==> [2/5] vvp 运行仿真
+=== FCCF Verilog testbench: 49 passed, 0 failed ===
 ALL PASS
+==> [3/5] 功能裁剪专项仿真
+=== tb_trim: 12 passed, 0 failed ===
+ALL PASS
+==> [5/5] diff C 与 RTL 的字节流
 OK: C and RTL byte streams are identical
 ```
 
 ---
 
-## 3. 用例清单
+## 3. 功能裁剪测试
 
-### 3.1 CRC（`c/test/crc_test.c`，6 条）
+C / Zig / Rust / Verilog 各自验证"关闭功能 → 收到控制位报 `FCCF_ERR_UNSUPPORTED` + 发送降级"，
+默认全开的回归测试不受影响。
+**Python 版不做裁剪**（解释型语言裁剪不改变产物体积），无裁剪专项测试。
+
+| 语言 | 开关入口 | 裁剪测试 |
+| --- | --- | --- |
+| C | `-DFCCF_FEAT_*=0` | `c/test/trim_test.c`，多组合编译运行（ADDR / SRC / ECHO / CRC16 / CRC32 / LONG / 全关） |
+| Zig | `fccf.zig` 顶部 `pub const feat_*` | 修改常量后 `zig test zig/fccf.zig` |
+| Rust | Cargo features | `cargo test --no-default-features --features ... trimming_unsupported` |
+| Verilog | module parameter | `verilog/tb/tb_trim.v` 12 条断言，已纳入 `run.sh` |
+
+C 单组合示例：
+
+```bash
+cd c/test
+cc -std=c99 -Wall -Wextra -DFCCF_FEAT_ADDR=0 -I../src trim_test.c ../src/fccf.c ../src/crc.c -o trim_test
+./trim_test        # 关闭 ADDR：收到 addr_en 帧报 0x12，发送不生成地址段
+```
+
+Rust 组合示例：
+
+```bash
+cd rust
+cargo test --offline --no-default-features --features feat-crc16,feat-long trimming_unsupported
+```
+
+## 4. 用例清单
+
+### 4.1 CRC（`c/test/crc_test.c`，6 条）
 
 | 断言 | 目的 |
 | --- | --- |
@@ -145,7 +183,7 @@ OK: C and RTL byte streams are identical
 | `Crc32ISOHDLC(zeros, 5) == 0xC622F71D` | 防止 CRC32 实现漂移 |
 | `Crc32ISOHDLC(zeros, 0) == 0x00000000` | init ^ xorout |
 
-### 3.2 协议、绑定与事务（`c/test/fccf_test.c`，156 条 / 48 组）
+### 4.2 协议、绑定与事务（`c/test/fccf_test.c`，156 条 / 48 组）
 
 | # | 组 | 断言数 | 覆盖点 |
 | --- | --- | --- | --- |
@@ -197,7 +235,7 @@ OK: C and RTL byte streams are identical
 | 46 | 关闭救帧 | 5 | `resync_tries = 0`：坏帧里的 `0xAF` 不再起帧，坏帧照报 |
 | 47 | CRC 无处安放 | 4 | 12 字节帧刚好填满缓冲、CRC 没位置：整帧作废计入 `drop`，不做越界移位 |
 
-### 3.3 Zig（36 条）
+### 4.3 Zig（38 条）
 
 `编码: 点对点回显`、`编码: 主从地址`、`编码: 指令 + 数据 + 校验`、`编码: 裸数据帧`、
 `解码: 带校验帧通过`、`解码: 校验错误上报 FRAME`、`从机: 回显应答`、
@@ -216,7 +254,7 @@ OK: C and RTL byte streams are identical
 `frameLen: 与编码器输出一致` 把编码器实际输出的每个前缀都喂给 `frameLen`：返回非 `null` 时必须等于
 完整帧长，保证「预判长度」和「编码长度」不会各算一套。
 
-### 3.4 Rust（36 条 + 1 doctest）
+### 4.4 Rust（36 条 + 1 doctest）
 
 `encode_point_to_point_echo`、`encode_with_address`、`encode_cmd_with_crc_and_data`、
 `encode_data_frame`、`decode_crc_ok_and_bad`、`slave_echo_reply`、`unbound_cmd_replies_unknown`、
@@ -231,7 +269,7 @@ OK: C and RTL byte streams are identical
 `af_in_payload_does_not_split_frame`、`resync_disabled_has_no_salvage`、
 `crc_tail_not_fitting_invalidates_frame`
 
-### 3.5 Python（`python/test_fccf.py`，47 条）
+### 4.5 Python（`python/test_fccf.py`，47 条）
 
 | 组 | 用例数 | 覆盖 |
 | --- | --- | --- |
@@ -241,7 +279,11 @@ OK: C and RTL byte streams are identical
 | 事务 | 6 | 10 ms × 5 次重发、50 ms 超时、abort、`TX_BUSY` / `NO_WRITE`、32 位回绕 |
 | 抗干扰 | 13 | `AF 00`、数据含 `AF`、严格模式、救帧、超长声明、4 KB 噪声、半帧超时、重入、统计、CRC 无处安放 |
 
-### 3.6 Verilog（`verilog/tb/tb_fccf.v`，49 条）
+### 4.6 Verilog（`verilog/tb/tb_fccf.v` 49 条 + `verilog/tb/tb_trim.v` 12 条）
+
+裁剪专项 `tb_trim.v` 实例化全部功能关闭的 `fccf_rx` / `fccf_tx`，检查：
+收到 `addr_en` / `echo` / `crc` 控制位上报 `0x12`、`stat_unsupported` 计数、不出帧；
+全裁剪下无功能帧仍可正常接收；TX 请求全功能时降级为 `AF 04 05`（不生成地址/源/回显/校验）。
 
 | 组 | 断言数 | 覆盖 |
 | --- | --- | --- |
@@ -255,7 +297,7 @@ OK: C and RTL byte streams are identical
 
 ---
 
-## 4. 共用帧向量
+## 5. 共用帧向量
 
 四套软件实现与 Verilog 编码器的断言都引用下表，改动协议时必须五处同步。
 
@@ -286,7 +328,7 @@ CRC 基准：
 
 ---
 
-## 5. 断言宏
+## 6. 断言宏
 
 `c/test/test.h` 提供两个宏，C 测试共用：
 
@@ -299,7 +341,7 @@ return TEST_REPORT();   /* 打印 "--- n/m passed", 有失败返回 1 */
 
 ---
 
-## 6. 新增用例
+## 7. 新增用例
 
 C 侧沿用现有脚手架：
 
@@ -350,7 +392,7 @@ TEST(cmd_cnt == 0);
 
 ---
 
-## 7. 常见问题
+## 8. 常见问题
 
 | 现象 | 原因 | 处理 |
 | --- | --- | --- |
@@ -367,7 +409,7 @@ TEST(cmd_cnt == 0);
 
 ---
 
-## 8. CI 建议
+## 9. CI 建议
 
 ```yaml
 # 三种实现分别跑, 任一失败即中断

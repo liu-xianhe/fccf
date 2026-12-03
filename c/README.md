@@ -294,6 +294,7 @@ void fccf_abort(fccf *n);        /* 放弃在途事务, 不触发错误回调 */
 | `FCCF_NO_SPACE` (-2) | `tx_buf` 放不下这一帧，或绑定表已满 |
 | `FCCF_TX_BUSY` (-3) | 已有在途事务 |
 | `FCCF_NO_WRITE` (-4) | 没配 `write` 回调 |
+| `FCCF_DISABLED` (-5) | 请求了被编译期裁剪掉的功能（`LONG=0` 且数据 > 65535） |
 
 协议错误码（`FCCF_ERR_*`，见 `src/fccf_def.h`）走应答数据域或错误绑定，不占用上面的返回码。
 
@@ -310,8 +311,23 @@ void fccf_abort(fccf *n);        /* 放弃在途事务, 不触发错误回调 */
 | `FCCF_TIMEOUT_MS` / `FCCF_RETRY_BUDGET_MS` / `FCCF_RETRY_MAX` / `FCCF_DEDUP_MS` | 10 / 50 / 4 / 60 | 超时与去重 |
 | `FCCF_FRAME_IDLE_MS` / `FCCF_RESYNC_TRIES` / `FCCF_RX_MIN` / `FCCF_TX_MIN` | 100 / 4 / 4 / 6 | 抗干扰：半帧超时 / 重同步上限 / 缓冲下限 |
 | `FCCF_ERR_*` / `FCCF_ERR_ANY` | — | 应答错误码 / 错误兜底绑定 |
+| `FCCF_FEAT_ADDR` / `SRC` / `ECHO` / `CRC16` / `CRC32` / `LONG` | 全 1 | 功能裁剪开关，编译期 `-D` 覆盖为 0 |
 
 `fccf.h` 里另有绑定表容量：`FCCF_CMD_SLOTS`（12）、`FCCF_ERR_SLOTS`（6）。
+
+
+## 功能裁剪（C）
+
+6 个开关默认全开，帧格式不变；关闭后收到对应控制位上报 `FCCF_ERR_UNSUPPORTED`（`0x12`），
+发送侧自动降级（仅超长数据被裁时返回硬错误）。完整语义见 [../README.md#功能裁剪](../README.md#功能裁剪)。
+
+开关是 `fccf_def.h` 里的 `#ifndef` 宏，编译前用 `-D` 覆盖：`FCCF_FEAT_ADDR` / `FCCF_FEAT_SRC` / `FCCF_FEAT_ECHO` / `FCCF_FEAT_CRC16` / `FCCF_FEAT_CRC32` / `FCCF_FEAT_LONG`。关闭 CRC 的模块用 `#if` 去掉查表与函数，确实减小产物。
+
+```bash
+cc -std=c99 -Wall -Wextra -DFCCF_FEAT_CRC32=0 -DFCCF_FEAT_LONG=0 -I../src trim_test.c ../src/fccf.c ../src/crc.c -o trim_test
+./trim_test
+```
+
 
 ---
 

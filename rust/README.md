@@ -125,7 +125,7 @@ pub fn new(cfg: Config<'a>) -> Result<Self>
 ```
 
 校验：`tx_buf.len() < TX_MIN` 或 `rx_buf.len() < RX_MIN` → `Err(BadArg)`；`addr > ADDR_MAX` → `Err(BadArg)`；
-`write` 为 `None` → `Err(NoWrite)`。
+`write` 为 `None` → `Err(NoWrite)`；关闭 `feat-long` 时发超长数据返回 `Err(Disabled)`。
 
 ### 接收处理绑定
 
@@ -255,7 +255,7 @@ assert_eq!(frame_len(&[0xAF, 0x41]), None);                  // 声明了长度�
 ### 本地错误
 
 ```rust
-pub enum Error { BadArg, NoSpace, Busy, NoWrite }
+pub enum Error { BadArg, NoSpace, Busy, NoWrite, Disabled }
 pub type Result<T> = core::result::Result<T, Error>;
 ```
 
@@ -297,6 +297,20 @@ pub struct Response<'a> {
 ```
 
 `Response` 实现了 `Default`（`code = err::NONE`、空数据），需要时可直接 `Response::default()`。
+
+
+## 功能裁剪（Rust）
+
+6 个开关默认全开，帧格式不变；关闭后收到对应控制位上报 `FCCF_ERR_UNSUPPORTED`（`0x12`），
+发送侧自动降级（仅超长数据被裁时返回硬错误）。完整语义见 [../README.md#功能裁剪](../README.md#功能裁剪)。
+
+6 个 Cargo features：`feat-addr` / `feat-src` / `feat-echo` / `feat-crc16` / `feat-crc32` / `feat-long`，`default` 全开。关闭示例见下。
+
+```bash
+cargo build --no-default-features --features feat-crc16,feat-long
+cargo test --offline --no-default-features --features feat-crc16,feat-long trimming_unsupported
+```
+
 
 ---
 

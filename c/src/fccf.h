@@ -32,6 +32,7 @@ typedef enum {
     FCCF_NO_SPACE = -2,  /* 缓冲/绑定表不够 */
     FCCF_TX_BUSY = -3,   /* 已有在途事务 */
     FCCF_NO_WRITE = -4,  /* write 回调为空 */
+    FCCF_DISABLED = -5,  /* 请求了被编译期裁剪掉的功能 */
 } fccf_status;
 
 /* 发送出口: 把一段字节写到串口/SPI 等物理层 */
@@ -81,6 +82,7 @@ typedef struct {
     uint32_t bad;    /* 结构或 CRC 错误被丢弃的候选帧 */
     uint32_t drop;   /* 超长(声明长度超出接收缓冲) / 半帧静默超时 */
     uint32_t resync; /* 坏帧内部重新找到帧头的次数 */
+    uint32_t unsupported; /* 收到被裁剪掉功能的控制位而丢弃的帧 */
 } fccf_stats;
 
 struct fccf;

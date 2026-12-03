@@ -19,6 +19,7 @@
 `define FCCF_ERR_NONE        8'h00
 `define FCCF_ERR_FRAME       8'h04
 `define FCCF_ERR_DISCARD     8'h06
+`define FCCF_ERR_UNSUPPORTED 8'h12
 
 // 字段宽度编码：0/1/2/3 -> 无 / 1 / 2 / 4 字节
 // 用宏而不是函数，便于在 generate / 常量表达式里使用。

@@ -83,12 +83,22 @@ pub mod err {
 const CMD_OK: u32 = 0x4B4F; // "OK"
 const CMD_ER: u32 = 0x5245; // "ER"
 
+// ---------------- 功能裁剪（Cargo features）----------------
+// 由 Cargo.toml 的 [features] 决定；关闭时发送侧降级、接收侧报 err::UNSUPPORTED。
+const FEAT_ADDR: bool = cfg!(feature = "feat-addr");
+const FEAT_SRC: bool = cfg!(feature = "feat-src");
+const FEAT_ECHO: bool = cfg!(feature = "feat-echo");
+const FEAT_CRC16: bool = cfg!(feature = "feat-crc16");
+const FEAT_CRC32: bool = cfg!(feature = "feat-crc32");
+const FEAT_LONG: bool = cfg!(feature = "feat-long");
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
     BadArg,
     NoSpace,
     Busy,
     NoWrite,
+    Disabled, // 请求了被裁剪掉的功能
 }
 
 pub type Result<T> = core::result::Result<T, Error>;
@@ -124,6 +134,7 @@ pub struct Stats {
     pub bad: u32,    // 结构或 CRC 错误被丢弃的候选帧
     pub drop: u32,   // 超长(声明长度超出接收缓冲) / 半帧静默超时
     pub resync: u32, // 坏帧内部重新找到帧头的次数
+    pub unsupported: u32, // 收到被裁剪功能控制位而丢弃的帧
 }
 
 /// 指令处理闭包：填 `resp` 即可，库负责组应答帧
@@ -201,6 +212,7 @@ enum Step {
     Frame,
     Fail,
     Over,
+    Unsupported,
 }
 
 /// CRC16-Modbus，返回标准 CRC 寄存器值（与 C 版 ModBusCRC16 一致）。
@@ -238,6 +250,47 @@ fn crc_bytes(len_size: usize) -> usize {
     if len_size == 4 { CRC32_BYTES } else { CRC16_BYTES }
 }
 
+/// 发送侧可用校验字节数：被裁剪的校验模式降级为 0
+fn tx_crc_bytes(ls: usize) -> usize {
+    if ls == 4 {
+        if FEAT_CRC32 && FEAT_LONG { CRC32_BYTES } else { 0 }
+    } else if FEAT_CRC16 {
+        CRC16_BYTES
+    } else {
+        0
+    }
+}
+
+/// 去重指纹：按编译进去的校验函数选，都不在时用 FNV-1a
+fn frame_fp(data: &[u8]) -> u32 {
+    if FEAT_CRC32 {
+        crc32(data)
+    } else if FEAT_CRC16 {
+        crc16(data) as u32
+    } else {
+        let mut h = 2166136261u32;
+        for &b in data {
+            h ^= b as u32;
+            h = h.wrapping_mul(16777619);
+        }
+        h
+    }
+}
+
+/// 控制字是否触碰被裁剪掉的功能
+fn unsupported_feature(cb: u8) -> bool {
+    let ls = width_bytes(((cb & 3) >> LEN_POS) as u32) as usize;
+    if !FEAT_ADDR && cb & CTRL_ADDR_EN != 0 { return true; }
+    if !FEAT_SRC && cb & CTRL_M_S != 0 { return true; }
+    if !FEAT_ECHO && cb & CTRL_ECHO != 0 { return true; }
+    if !FEAT_LONG && ls == 4 { return true; }
+    if cb & CTRL_CRC != 0 {
+        if ls == 4 && !FEAT_CRC32 { return true; }
+        if ls != 4 && !FEAT_CRC16 { return true; }
+    }
+    false
+}
+
 fn put_le(buf: &mut [u8], v: u32, nbytes: usize) {
     for i in 0..nbytes {
         buf[i] = (v >> (8 * i)) as u8;
@@ -255,6 +308,9 @@ pub fn frame_len(bytes: &[u8]) -> Option<usize> {
         return None;
     }
     let cb = bytes[1];
+    if unsupported_feature(cb) {
+        return None;
+    }
     let us = width_bytes(((cb & (3 << USER_POS)) >> USER_POS) as u32) as usize;
     let ls = width_bytes(((cb & (3 << LEN_POS)) >> LEN_POS) as u32) as usize;
 
@@ -319,33 +375,41 @@ fn encode(
     prefix: Option<u8>,
     data: &[u8],
 ) -> Result<usize> {
+    // TX 降级：被裁剪的功能不生成对应控制位/字段
+    let eff_addr = addr_en && FEAT_ADDR;
+    let eff_src = with_src && FEAT_SRC;
+    let eff_echo = echo && FEAT_ECHO;
     let ulen = data.len() + usize::from(prefix.is_some());
     let uc = width_code(cmd);
     let lc = width_code(ulen as u32);
     let us = width_bytes(uc) as usize;
     let ls = width_bytes(lc) as usize;
+    if !FEAT_LONG && ls == 4 {
+        return Err(Error::Disabled);
+    }
+    let crc_n = if crc { tx_crc_bytes(ls) } else { 0 };
     let total = 2
-        + if addr_en { ADDR_BYTES } else { 0 }
-        + if with_src { ADDR_BYTES } else { 0 }
+        + if eff_addr { ADDR_BYTES } else { 0 }
+        + if eff_src { ADDR_BYTES } else { 0 }
         + us
         + ls
         + ulen
-        + if crc { crc_bytes(ls) } else { 0 };
+        + crc_n;
     if total > tx.len() {
         return Err(Error::NoSpace);
     }
 
     let mut ctrl = 0u8;
-    if with_src {
+    if eff_src {
         ctrl |= CTRL_M_S;
     }
-    if crc {
+    if crc_n != 0 {
         ctrl |= CTRL_CRC;
     }
-    if echo && cmd != 0 {
+    if eff_echo && cmd != 0 {
         ctrl |= CTRL_ECHO;
     }
-    if addr_en {
+    if eff_addr {
         ctrl |= CTRL_ADDR_EN;
     }
     ctrl |= (uc as u8) << USER_POS;
@@ -356,11 +420,11 @@ fn encode(
     i += 1;
     tx[i] = ctrl;
     i += 1;
-    if addr_en {
+    if eff_addr {
         put_le(&mut tx[i..], dst, ADDR_BYTES);
         i += ADDR_BYTES;
     }
-    if with_src {
+    if eff_src {
         put_le(&mut tx[i..], src, ADDR_BYTES);
         i += ADDR_BYTES;
     }
@@ -380,16 +444,15 @@ fn encode(
         tx[i..i + data.len()].copy_from_slice(data);
         i += data.len();
     }
-    if crc {
+    if crc_n != 0 {
         // 覆盖范围：校验字段之前的全部字节
-        let nb = crc_bytes(ls);
         let c = if ls == 4 {
             crc32(&tx[..i])
         } else {
             crc16(&tx[..i]) as u32
         };
-        put_le(&mut tx[i..], c, nb);
-        i += nb;
+        put_le(&mut tx[i..], c, crc_n);
+        i += crc_n;
     }
     Ok(i)
 }
@@ -461,6 +524,9 @@ impl<'a> Node<'a> {
         }
         if cfg.retry_budget_ms < cfg.timeout_ms {
             cfg.retry_budget_ms = cfg.timeout_ms;
+        }
+        if !FEAT_CRC16 && !FEAT_CRC32 {
+            cfg.crc = false; // 两种校验都被裁剪
         }
         if !cfg.crc {
             cfg.require_crc = false; // 本机不校验时严格模式无从谈起
@@ -769,6 +835,11 @@ impl<'a> Node<'a> {
                     self.rx_reset();
                     return Step::More;
                 }
+                // 功能裁剪：控制字请求了关闭的功能 -> 不支持，直接丢弃
+                if unsupported_feature(b) {
+                    self.rx_reset();
+                    return Step::Unsupported;
+                }
                 // 严格模式：无校验的候选帧一律不认
                 if self.cfg.require_crc && b & CTRL_CRC == 0 {
                     return Step::Fail;
@@ -1035,7 +1106,7 @@ impl<'a> Node<'a> {
         }
 
         let crc_len = self.pos - self.rx_crc_bytes();
-        let fp = crc32(&self.cfg.rx_buf[..crc_len]); // 去重指纹，与帧校验宽度无关
+        let fp = frame_fp(&self.cfg.rx_buf[..crc_len]); // 去重指纹，与帧校验宽度无关
 
         // 去重：窗口内重复请求 -> 重发缓存应答
         if self.dup_valid
@@ -1101,6 +1172,11 @@ impl<'a> Node<'a> {
                 true
             }
             Step::More => false,
+            Step::Unsupported => {
+                self.stat.unsupported += 1;
+                self.emit_error(err::UNSUPPORTED);
+                false
+            }
             s => {
                 if s == Step::Over {
                     self.stat.drop += 1;
@@ -1131,6 +1207,13 @@ impl<'a> Node<'a> {
                     frames += 1;
                 }
                 Step::More => {}
+                Step::Unsupported => {
+                    self.stat.unsupported += 1;
+                    if !reported {
+                        reported = true;
+                        self.emit_error(err::UNSUPPORTED);
+                    }
+                }
                 s => {
                     if s == Step::Over {
                         self.stat.drop += 1;
@@ -1955,4 +2038,63 @@ mod tests {
         assert_eq!(rx.feed(&bad), 0);
         assert_eq!(hits.get(), 1);
     }
+
+    // ---- 功能裁剪专项 ----
+    #[test]
+    fn trimming_unsupported_and_degrade() {
+        let mut tx = [0u8; 64];
+        let mut rx = [0u8; 64];
+        let sent_ctrl = Rc::new(Cell::new(0u8));
+        let sc = sent_ctrl.clone();
+        let mut cfg = Config::new(&mut tx, &mut rx);
+        cfg.write = Some(Box::new(move |b: &[u8]| sc.set(b.get(1).copied().unwrap_or(0))));
+        let mut n = Node::new(cfg).unwrap();
+        let errs = Rc::new(Cell::new(0u8));
+        let e = errs.clone();
+        n.bind_error(err::UNSUPPORTED, move |code| e.set(code));
+
+        // 逐项检查：控制字触碰被裁功能 -> UNSUPPORTED
+        let cases: &[(u8, &[u8], bool)] = &[
+            (CTRL_ADDR_EN, &[0xAF, 0x14, 0xA5, 0x00, 0x05], !FEAT_ADDR),
+            (CTRL_M_S, &[0xAF, 0x84, 0x05], !FEAT_SRC),
+            (CTRL_ECHO, &[0xAF, 0x24, 0x05], !FEAT_ECHO),
+        ];
+        for &(_, frame, disabled) in cases {
+            let before = n.stats().unsupported;
+            n.feed(frame);
+            if disabled {
+                assert_eq!(errs.get(), err::UNSUPPORTED);
+                assert_eq!(n.stats().unsupported, before + 1);
+            } else {
+                assert_eq!(n.stats().unsupported, before);
+            }
+        }
+
+        // LONG 关闭：4 字节长度字段帧被拒，长数据发送返回 Disabled
+        if !FEAT_LONG {
+            let before = n.stats().unsupported;
+            n.feed(&[0xAF, 0x47, 0x05, 0x01, 0x00, 0x00, 0x00, 0x5A,
+                     0x57, 0x61, 0xF0, 0x71]);
+            assert_eq!(n.stats().unsupported, before + 1);
+            let big = vec![0x5Au8; 65536];
+            assert_eq!(n.send_data(0, &big), Err(Error::Disabled));
+        }
+
+        // CRC16 关闭：带 CRC16 的短帧被拒，发送不置 CRC 位
+        if !FEAT_CRC16 {
+            let before = n.stats().unsupported;
+            n.feed(&[0xAF, 0x65, 0x05, 0x01, 0x00, 0xFF, 0x45]);
+            assert_eq!(n.stats().unsupported, before + 1);
+            n.send_cmd_data(0, 5, &[0x5A]).unwrap();
+            assert_eq!(sent_ctrl.get() & CTRL_CRC, 0);
+        }
+
+        // 两种 CRC 都关：cfg.crc 被强制清零，发送无校验
+        if !FEAT_CRC16 && !FEAT_CRC32 {
+            n.abort();
+            n.send_cmd(0, 5).unwrap();
+            assert_eq!(sent_ctrl.get() & CTRL_CRC, 0);
+        }
+    }
+
 }

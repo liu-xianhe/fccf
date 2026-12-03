@@ -41,6 +41,43 @@
 #define FCCF_CRC16_BYTES   2u
 #define FCCF_CRC32_BYTES   4u
 
+/* ---------------- 功能裁剪 (编译期, 在包含本头文件前 -D 覆盖) ----------------
+ * 每个开关 0=关闭/1=开启, 默认全开以保持完整协议行为。
+ * 关闭某功能后: 发送侧不再生成对应字段(自动降级), 接收侧若收到置位了
+ * 对应控制位的帧, 立即上报 FCCF_ERR_UNSUPPORTED 并丢弃, 相关编解码代码
+ * 被 #if 编译掉, 不占 flash / RAM。
+ *
+ *   FCCF_FEAT_ADDR   目标/源地址段 (bit4 addr_en, bit7 m_s 的地址部分)
+ *   FCCF_FEAT_SRC    主从源地址 (bit7 m_s)
+ *   FCCF_FEAT_ECHO   指令回显 (bit5 echo)
+ *   FCCF_FEAT_CRC16  CRC16 校验 (len_size != 4 时的校验)
+ *   FCCF_FEAT_CRC32  CRC32 校验 (len_size == 4 时的校验)
+ *   FCCF_FEAT_LONG   4 字节长度字段 + CRC32 触发条件 (len_size = 4)
+ *
+ * 依赖约束: CRC32 只在 LONG 开启时有意义; 单独关闭 CRC32 时, 带 4 字节
+ * 长度字段的帧仍会被 CRC16 校验(宽度按 crc_bytes 退化为 2)? 不会 —— 为
+ * 保持线上格式唯一, LONG=1 且 CRC32=0 时, 收到 len_size=4 的校验帧直接
+ * 上报 UNSUPPORTED。发送侧 len>0xFFFF 且 LONG=0 时返回 FCCF_DISABLED。
+ */
+#ifndef FCCF_FEAT_ADDR
+#define FCCF_FEAT_ADDR  1u
+#endif
+#ifndef FCCF_FEAT_SRC
+#define FCCF_FEAT_SRC   1u
+#endif
+#ifndef FCCF_FEAT_ECHO
+#define FCCF_FEAT_ECHO  1u
+#endif
+#ifndef FCCF_FEAT_CRC16
+#define FCCF_FEAT_CRC16 1u
+#endif
+#ifndef FCCF_FEAT_CRC32
+#define FCCF_FEAT_CRC32 1u
+#endif
+#ifndef FCCF_FEAT_LONG
+#define FCCF_FEAT_LONG  1u
+#endif
+
 /* ---------------- 应答错误码 (数据域首字节) ----------------
  * 0x00 成功; 0x01-0x0F 传输/指令层; 0x10-0x1F 数据/参数层;
  * 0x20-0x2F 资源/设备层; 0x7F 未指定。详见 README「错误码」。

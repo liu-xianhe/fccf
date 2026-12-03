@@ -10,7 +10,7 @@
 > 项目状态：协议、编码器、解码器、主从事务均已完成；C / Zig / Rust / Python 四套软件实现与 Verilog IP 核
 > 通过同一组帧向量，RTL 编码器与 C 编码器逐字节 diff 一致；
 > 剩余联调与硬件实测项见 [已知问题与路线图](#已知问题与路线图)。
-> 协议为 **v0.5**（2 字节地址 + 条件 CRC32 + 全字段小端）、接口/行为为 **v0.4.2**（按指令号绑定 + 三档发送 + 抗干扰加固），与 v0.1 不兼容，见[变更记录](#变更记录)。
+> 协议为 **v0.5**（2 字节地址 + 条件 CRC32 + 全字段小端）、接口/行为为 **v0.6**（按指令号绑定 + 三档发送 + 抗干扰加固 + **编译期功能裁剪**），与 v0.1 不兼容，见[变更记录](#变更记录)。
 
 ## 目录
 
@@ -30,6 +30,7 @@
   - [抗干扰与鲁棒性](#抗干扰与鲁棒性)
   - [帧示例](#帧示例)
   - [API](#api)
+  - [功能裁剪](#功能裁剪)
     - [接收处理：按指令号绑定](#接收处理按指令号绑定)
     - [发送：三档，各用最小帧](#发送三档各用最小帧)
     - [四语言对照](#四语言对照)
@@ -717,6 +718,43 @@ Python `fccf.frame_len`（返回 `-1` 表示未知），四者行为一致。
 [c/README.md](c/README.md) · [zig/README.md](zig/README.md) · [rust/README.md](rust/README.md) ·
 [python/README.md](python/README.md) · [verilog/README.md](verilog/README.md)。
 
+## 功能裁剪
+
+协议栈支持**编译期功能裁剪**：按需关闭不用的功能，减小代码体积（C/Zig/Rust）与 FPGA 资源占用
+（Verilog `generate` 不例化被关闭的模块）。默认全开，行为与完整版一致。
+**Python 版不做裁剪**：解释型语言裁剪不改变产物体积，Python 始终以全功能配置运行，无开关、无 `Disabled` / `unsupported`。
+
+| 开关 | 关闭的语义 | 收到对应控制位 | 发送侧降级 |
+| --- | --- | --- | --- |
+| `ADDR` | 目标 / 源地址段（bit4 `addr_en`） | `ERR_UNSUPPORTED` | 不生成地址段 |
+| `SRC` | 主从源地址（bit7 `m_s`） | `ERR_UNSUPPORTED` | 不生成源地址 |
+| `ECHO` | 指令回显（bit5 `echo`） | `ERR_UNSUPPORTED` | 按普通应答处理 |
+| `CRC16` | 短数据帧的 CRC16 | `ERR_UNSUPPORTED` | 该帧不带校验 |
+| `CRC32` | 4 字节长度帧的 CRC32 | `ERR_UNSUPPORTED` | 该帧不带校验 |
+| `LONG` | 4 字节长度字段（> 65535 字节） | `ERR_UNSUPPORTED` | 超长数据返回 `FCCF_DISABLED` |
+
+**关键约定**
+- 接收侧：控制字里出现了**被关闭功能对应的位**，立即丢弃该帧，通过 `fccf_bind_error`
+  上报 `FCCF_ERR_UNSUPPORTED`（`0x12`），统计 `stats.unsupported++`。不做坏帧救帧，
+  避免噪声被放大；不会触发任何指令回调。
+- 发送侧：**自动降级**——被裁掉的功能不生成对应字段。唯一的硬错误是 `LONG=0` 且数据
+  超过 65535 字节，此时 `fccf_send_*` 返回 `FCCF_DISABLED`（C）、`Error.Disabled`（Zig）、
+  `Error::Disabled`（Rust）。Python 不裁剪，无此错误码。
+- 依赖：**CRC32 只在 `LONG` 打开时有意义**。若 `LONG=1` 而 `CRC32=0`，带 4 字节长度的
+  校验帧仍上报 `UNSUPPORTED`。两种 CRC 都关时，配置里的 `crc` 被强制为 `false`。
+
+各语言的开关入口：
+
+| 语言 | 开关写法 | 示例 |
+| --- | --- | --- |
+| C | 编译期 `-D` 宏（含 `fccf_def.h` 前） | `zig cc -DFCCF_FEAT_CRC32=0 -DFCCF_FEAT_LONG=0 ...` |
+| Zig | `fccf.zig` 顶部 `pub const feat_*` | `pub const feat_crc32 = false;` |
+| Rust | Cargo features | `cargo build --no-default-features --features feat-crc16` |
+| Verilog | module parameter | `fccf_rx #(.ENABLE_CRC32(0), .ENABLE_LONG(0)) u_rx(...)` |
+
+裁剪组合下 CRC 累加器按开关条件例化（C 用 `#if` 去掉查表与函数，Verilog 用 `generate if`），
+`c/test/trim_test.c` 与 `verilog/tb/tb_trim.v` 覆盖各组合的"不支持上报 + 发送降级"行为。
+
 ## 目录结构
 
 ```
@@ -724,16 +762,17 @@ fccf/
 ├── c/
 │   ├── README.md         C 接口说明与最小示例
 │   ├── src/
-│   │   ├── fccf_def.h    控制位宏、地址 / 错误码 / 超时常量
+│   │   ├── fccf_def.h    控制位宏、地址 / 错误码 / 超时常量 / 功能裁剪开关
 │   │   ├── fccf.h        对外 API：配置、帧、回调、发送与接收
 │   │   ├── fccf.c        编码 + 解码状态机 + 节点逻辑（地址过滤、应答、去重、重发）
-│   │   ├── crc.h / crc.c CRC16-Modbus 查表实现
-│   │   └── Crc32ISOHDLC（CRC32-ISO-HDLC，zlib 兼容）
+│   │   ├── crc.h / crc.c CRC16-Modbus 查表实现（可被裁剪掉）
+│   │   └── Crc32ISOHDLC（CRC32-ISO-HDLC，zlib 兼容，可被裁剪掉）
 │   └── test/
 │       ├── makefile
 │       ├── test.h        断言宏 + 失败计数
 │       ├── crc_test.c    CRC 单测（6 条）
-│       └── fccf_test.c   协议 / 绑定 / 事务 / 帧长 / 抗干扰断言（156 条）
+│       ├── fccf_test.c   协议 / 绑定 / 事务 / 帧长 / 抗干扰断言（156 条）
+│       └── trim_test.c   功能裁剪专项（多种 -D 组合编译运行）
 ├── zig/
 │   ├── README.md         Zig 接口说明与最小示例
 │   └── fccf.zig          Zig 版实现（38 条测试）
@@ -743,7 +782,7 @@ fccf/
 │   └── src/lib.rs        Rust 版实现（36 条测试 + doctest）
 ├── python/
 │   ├── README.md         Python 接口说明与最小示例
-│   ├── fccf.py           Python 版实现（47 条测试）
+│   ├── fccf.py           Python 版实现（47 条测试，不做裁剪）
 │   └── test_fccf.py      标准库 unittest 用例
 ├── verilog/
 │   ├── README.md         IP 核接口 / 参数 / 集成说明
@@ -757,6 +796,7 @@ fccf/
 │   │   └── fccf_top.v    顶层封装
 │   └── tb/
 │       ├── tb_fccf.v     49 条断言的 testbench
+│       ├── tb_trim.v     12 条裁剪断言的 testbench
 │       └── gen_vectors.c C 侧参考向量生成器
 ├── docs/
 │   ├── API.md            C/Zig/Rust/Python 接口参考：配置 / 回调 / 发送 / 驱动 / 集成约束
@@ -774,7 +814,7 @@ make -C c/test run                    # C（gcc / clang / zig cc 任一；无 ma
 zig test zig/fccf.zig                 # Zig
 cd rust && cargo test                 # Rust
 cd python && python3 -m unittest -v test_fccf  # Python（3.9+，标准库）
-./verilog/run.sh                      # Verilog：43 条断言 + C↔RTL 逐字节 diff
+./verilog/run.sh                      # Verilog：49 + 12 条断言 + C↔RTL 逐字节 diff
 ```
 
 当前结果：
@@ -783,9 +823,9 @@ cd python && python3 -m unittest -v test_fccf  # Python（3.9+，标准库）
 | --- | --- | --- |
 | C | `crc_test` 6 条 + `fccf_test` 156 条 | 162/162 通过 |
 | Zig | 38 条 | 38/38 通过 |
-| Rust | 36 条 + 1 doctest | 37/37 通过 |
+| Rust | 36 条 + 1 doctest | 37/37 通过（裁剪组合另测） |
 | Python | `test_fccf.py` 47 条 | 47/47 通过 |
-| Verilog | `tb_fccf.v` 49 条 + 8 组向量 diff | 49/49 通过，diff 一致 |
+| Verilog | `tb_fccf.v` 49 条 + `tb_trim.v` 12 条 + 8 组向量 diff | 61/61 通过，diff 一致 |
 
 无 make 时的编译命令、逐条用例清单、共用向量表、常见失败排查与 CI 配置见
 **[docs/TESTING.md](docs/TESTING.md)**；IP 核的接口表、参数换算与集成约束见
@@ -822,6 +862,18 @@ cd python && python3 -m unittest -v test_fccf  # Python（3.9+，标准库）
 5. 主机在等待应答期间不产生应答帧（单工事务模型），双向同时收发的场景需上层拆分。
 
 ## 变更记录
+
+### v0.6（功能裁剪，帧格式不变）
+- 新增 6 个编译期功能开关：`ADDR` / `SRC` / `ECHO` / `CRC16` / `CRC32` / `LONG`，
+  默认全开，帧格式与 v0.5 完全一致（**非不兼容变更**）。
+- 接收侧：控制字请求了被关闭的功能 → 上报 `FCCF_ERR_UNSUPPORTED`（`0x12`）并丢弃，
+  新增 `stats.unsupported` 统计；发送侧自动降级，超长数据被裁时返回 `FCCF_DISABLED`。
+  Python 版不参与裁剪（始终全功能）。
+- C 用 `#if` 去掉被裁 CRC 的查表与函数；Zig 用 `comptime` 常量；Rust 用 Cargo features；
+  C 用 `-D` 宏、Zig 用顶部常量、Rust 用 Cargo features、Verilog 用 parameter + `generate`
+  不例化被关的 CRC 累加器；Python 不做裁剪。
+- 新增 C `trim_test.c`、Verilog `tb_trim.v`，相关语言补裁剪专项测试（Python 不裁剪）；`docs/API.md`、
+  `docs/TESTING.md` 与五份语言 README 同步。
 
 ### v0.5（2 字节地址 + 条件 CRC32，线上格式不兼容）
 

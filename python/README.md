@@ -8,7 +8,7 @@
 | 文件 | 说明 |
 | --- | --- |
 | `fccf.py` | 协议实现：`Config` / `Node` / `Frame` / `Response` / `Stats` / `crc16` / `crc32` / `frame_len` |
-| `test_fccf.py` | 46 个 `unittest` 用例（编码、解码、绑定、事务、抗干扰、共用向量） |
+| `test_fccf.py` | 47 个 `unittest` 用例（编码、解码、绑定、事务、抗干扰、共用向量） |
 
 要求 Python 3.9+，无第三方依赖。
 
@@ -100,7 +100,7 @@ node.poll(now_ms)
 | `abort()` | `None` | 放弃在途事务 |
 | `stats()` | `Stats` | 抗干扰统计快照：`frames` / `bad` / `drop` / `resync` |
 
-`Status`：`OK=0`、`BAD_ARG=-1`、`NO_SPACE=-2`、`TX_BUSY=-3`、`NO_WRITE=-4`。
+`Status`：`OK=0`、`BAD_ARG=-1`、`NO_SPACE=-2`、`TX_BUSY=-3`、`NO_WRITE=-4`（Python 版不做功能裁剪，故无 `DISABLED`）。
 发送帧只编码一次，10 ms 一轮重发、50 ms 预算内共 5 次发送，重发逐字节一致；
 60 ms 窗口内收到逐字节相同的请求会直接重发缓存应答，不重复执行业务。
 
@@ -149,4 +149,5 @@ python3 -m unittest -v test_fccf
 | 配置非法 | `fccf_init` 返回 `BAD_ARG` | `Node::init` 返回 `Err` | 构造抛 `FccfError` |
 | 运行时错误 | 返回 `fccf_status` | 返回 `Result` | 返回 `Status` |
 
-协议行为、字段宽度选择、CRC 字节序、状态机与事务时序完全一致。
+协议行为、字段宽度选择、CRC 字节序、状态机与事务时序与 C/Zig/Rust 全开配置完全一致。
+Python 版始终启用全部功能，不做编译期功能裁剪。

@@ -58,6 +58,79 @@ static uint32_t rx_crc_bytes(const fccf *n)
     return (n->ctrl & FCCF_CTRL_CRC) ? crc_bytes(n->len_size) : 0u;
 }
 
+/* 发送侧实际可用的校验字节数: 被裁剪的校验模式降级为 0(不带校验) */
+static uint32_t tx_crc_bytes(uint32_t ls)
+{
+    if (ls == 4u) {
+#if (FCCF_FEAT_CRC32 && FCCF_FEAT_LONG)
+        return FCCF_CRC32_BYTES;
+#else
+        return 0u;
+#endif
+    }
+#if FCCF_FEAT_CRC16
+    return FCCF_CRC16_BYTES;
+#else
+    return 0u;
+#endif
+}
+
+/* 去重指纹: 按编译进去的校验函数选, 都不在时用 FNV-1a */
+static uint32_t frame_fp(const uint8_t *p, uint32_t n)
+{
+#if FCCF_FEAT_CRC32
+    return Crc32ISOHDLC(p, n);
+#elif FCCF_FEAT_CRC16
+    return (uint32_t)ModBusCRC16(p, n);
+#else
+    uint32_t h = 2166136261u, i;
+    for (i = 0; i < n; i++) {
+        h ^= p[i];
+        h *= 16777619u;
+    }
+    return h;
+#endif
+}
+
+/* 控制字是否触碰了被裁剪掉的功能: 是则返回 FCCF_ERR_UNSUPPORTED, 否则 0.
+ * 全部开关打开时整函数编译为空壳, 优化后无开销。 */
+static uint8_t unsupported_feature(uint8_t cb)
+{
+    uint32_t ls = 0u;
+#if (!FCCF_FEAT_ADDR) || (!FCCF_FEAT_SRC) || (!FCCF_FEAT_ECHO) || \
+    (!FCCF_FEAT_CRC16) || (!FCCF_FEAT_CRC32) || (!FCCF_FEAT_LONG)
+    ls = width_bytes((uint32_t)((cb & FCCF_LEN_MASK) >> FCCF_LEN_POS));
+#else
+    (void)cb;
+#endif
+#if !FCCF_FEAT_ADDR
+    if (cb & FCCF_CTRL_ADDR_EN)
+        return FCCF_ERR_UNSUPPORTED;
+#endif
+#if !FCCF_FEAT_SRC
+    if (cb & FCCF_CTRL_M_S)
+        return FCCF_ERR_UNSUPPORTED;
+#endif
+#if !FCCF_FEAT_ECHO
+    if (cb & FCCF_CTRL_ECHO)
+        return FCCF_ERR_UNSUPPORTED;
+#endif
+#if !FCCF_FEAT_LONG
+    if (ls == 4u)
+        return FCCF_ERR_UNSUPPORTED;
+#endif
+#if !FCCF_FEAT_CRC16
+    if ((cb & FCCF_CTRL_CRC) && ls != 4u)
+        return FCCF_ERR_UNSUPPORTED;
+#endif
+#if !FCCF_FEAT_CRC32
+    if ((cb & FCCF_CTRL_CRC) && ls == 4u)
+        return FCCF_ERR_UNSUPPORTED;
+#endif
+    (void)ls;
+    return 0u;
+}
+
 /* ---------------- 帧长预判 ---------------- */
 
 int fccf_frame_len(const uint8_t *data, uint32_t len)
@@ -69,6 +142,8 @@ int fccf_frame_len(const uint8_t *data, uint32_t len)
         return -1;
 
     cb = data[1];
+    if (unsupported_feature(cb))
+        return -1; /* 控制字触碰了被裁剪掉的功能 */
     us = width_bytes((uint32_t)((cb & FCCF_USER_MASK) >> FCCF_USER_POS));
     ls = width_bytes((uint32_t)((cb & FCCF_LEN_MASK) >> FCCF_LEN_POS));
 
@@ -113,18 +188,32 @@ static uint32_t fccf_encode(fccf *n, bool addr_en, bool with_src,
     uint32_t lc = width_code(ulen);
     uint32_t us = width_bytes(uc);
     uint32_t ls = width_bytes(lc);
+    /* TX 降级: 被裁剪的功能不生成对应控制位/字段 */
+#if !FCCF_FEAT_ADDR
+    addr_en = false;
+#endif
+#if !FCCF_FEAT_SRC
+    with_src = false;
+#endif
+#if !FCCF_FEAT_ECHO
+    echo = false;
+#endif
+    uint32_t crc_n = n->cfg.crc ? tx_crc_bytes(ls) : 0u;
     uint32_t total = 2u + (addr_en ? FCCF_ADDR_BYTES : 0u) +
-                     (with_src ? FCCF_ADDR_BYTES : 0u) + us + ls + ulen +
-                     (n->cfg.crc ? crc_bytes(ls) : 0u);
+                     (with_src ? FCCF_ADDR_BYTES : 0u) + us + ls + ulen + crc_n;
     uint32_t i = 0;
     uint8_t ctrl = 0;
 
+#if !FCCF_FEAT_LONG
+    if (ls == 4u)
+        return 0; /* 4 字节长度被裁剪, 无法编码 */
+#endif
     if (!p || total > n->cfg.tx_cap)
         return 0;
 
     if (with_src)
         ctrl |= FCCF_CTRL_M_S;
-    if (n->cfg.crc)
+    if (crc_n)
         ctrl |= FCCF_CTRL_CRC;
     if (echo && cmd != 0)
         ctrl |= FCCF_CTRL_ECHO;
@@ -157,15 +246,19 @@ static uint32_t fccf_encode(fccf *n, bool addr_en, bool with_src,
         memcpy(&p[i], data, len);
         i += len;
     }
-    if (n->cfg.crc) {
+    if (crc_n) {
         /* 覆盖范围: 校验字段之前的全部字节(帧头、控制字、地址、指令、长度、数据) */
-        if (ls == 4u) {
+#if FCCF_FEAT_CRC32
+        if (ls == 4u)
             put_le(&p[i], Crc32ISOHDLC(p, i), FCCF_CRC32_BYTES);
-            i += FCCF_CRC32_BYTES;
-        } else {
+        else
+#endif
+#if FCCF_FEAT_CRC16
             put_le(&p[i], ModBusCRC16(p, i), FCCF_CRC16_BYTES);
-            i += FCCF_CRC16_BYTES;
-        }
+#else
+            (void)p;
+#endif
+        i += crc_n;
     }
     return i;
 }
@@ -262,7 +355,8 @@ static bool go_src(fccf *n)
     return go_user(n);
 }
 
-/* 0 继续, 1 收齐一帧, -1 结构/校验错误, -2 长度或容量越界.
+/* 0 继续, 1 收齐一帧, -1 结构/校验错误, -2 长度或容量越界,
+ * -3 控制字请求了被裁剪掉的功能(单独上报 UNSUPPORTED, 不做坏帧重同步).
  * 失败时不复位解析状态(由 fccf_feed 决定重同步还是彻底复位),
  * 这样已收字节还能被重新扫描, 救出夹在坏帧里的真帧. */
 static int rx_byte(fccf *n, uint8_t b)
@@ -297,6 +391,15 @@ static int rx_byte(fccf *n, uint8_t b)
         if (b == 0) {
             rx_reset(n);
             return 0;
+        }
+        /* 功能裁剪: 控制字请求了编译期关闭的功能 -> 不支持, 直接丢弃。
+         * 不进入正常解析, 不触发指令回调, 也不做坏帧救帧(避免噪声放大)。 */
+        {
+            uint8_t uns = unsupported_feature(b);
+            if (uns) {
+                rx_reset(n);
+                return -3;
+            }
         }
         /* 严格模式: 无校验的候选帧一律不认。噪声里 0xAF 后面跟一个
          * crc 位为 0 的控制字节就可能凑成一个"合法"短帧, 这是误启动
@@ -368,9 +471,22 @@ static int rx_byte(fccf *n, uint8_t b)
         n->value |= (uint32_t)b << (8u * (width - n->need));
         if (--n->need == 0) {
             uint32_t crc_len = n->pos - width; /* 校验字段之前的所有字节 */
-            bool ok = (width == FCCF_CRC32_BYTES)
-                        ? (Crc32ISOHDLC(n->cfg.rx_buf, crc_len) == n->value)
-                        : (ModBusCRC16(n->cfg.rx_buf, crc_len) == (uint16_t)n->value);
+            bool ok;
+#if (FCCF_FEAT_CRC16 && FCCF_FEAT_CRC32)
+            ok = (width == FCCF_CRC32_BYTES)
+                   ? (Crc32ISOHDLC(n->cfg.rx_buf, crc_len) == n->value)
+                   : (ModBusCRC16(n->cfg.rx_buf, crc_len) == (uint16_t)n->value);
+#elif FCCF_FEAT_CRC32
+            (void)width;
+            ok = (Crc32ISOHDLC(n->cfg.rx_buf, crc_len) == n->value);
+#elif FCCF_FEAT_CRC16
+            (void)width;
+            ok = (ModBusCRC16(n->cfg.rx_buf, crc_len) == (uint16_t)n->value);
+#else
+            (void)width;
+            (void)crc_len;
+            ok = false; /* 两种校验都被裁剪, 带校验帧在 ST_CTRL 已被拒 */
+#endif
             if (!ok)
                 return -1;
             n->st = ST_DONE;
@@ -564,7 +680,7 @@ static void handle_frame(fccf *n)
     fccf_frame f = n->frame;
     bool addr_en = (n->ctrl & FCCF_CTRL_ADDR_EN) != 0;
     uint32_t crc_len = n->pos - rx_crc_bytes(n);
-    uint32_t fp = Crc32ISOHDLC(n->cfg.rx_buf, crc_len); /* 去重指纹, 与帧校验宽度无关 */
+    uint32_t fp = frame_fp(n->cfg.rx_buf, crc_len); /* 去重指纹, 与帧校验宽度无关 */
 
     if (addr_en && f.dst != n->cfg.addr)
         return; /* 不是发给本机的, 静默丢弃 */
@@ -649,7 +765,11 @@ fccf_status fccf_init(fccf *n, const fccf_config *cfg)
         n->cfg.retry_budget_ms = FCCF_RETRY_BUDGET_MS;
     if (n->cfg.retry_budget_ms < n->cfg.timeout_ms)
         n->cfg.retry_budget_ms = n->cfg.timeout_ms;
-    if (!n->cfg.crc)             /* 本机不校验时严格模式无从谈起 */
+    /* 本机无校验能力(配置关闭 或 两种 CRC 都被编译掉)时严格模式无从谈起 */
+#if (!FCCF_FEAT_CRC16 && !FCCF_FEAT_CRC32)
+    n->cfg.crc = false;
+#endif
+    if (!n->cfg.crc)
         n->cfg.require_crc = false;
     if (!n->cfg.dup_buf || !n->cfg.dup_cap) { /* 半套配置当作"不去重" */
         n->cfg.dup_buf = NULL;
@@ -750,6 +870,10 @@ fccf_status fccf_send_cmd_data(fccf *n, uint32_t dst, uint32_t cmd, const void *
         return FCCF_TX_BUSY;
     if (len && !data)
         return FCCF_BAD_ARG;
+#if !FCCF_FEAT_LONG
+    if (len > 0xFFFFu)
+        return FCCF_DISABLED; /* 长数据被裁剪, 无法用 4 字节长度字段 */
+#endif
 
     d = dst ? dst : n->cfg.dst;
     if (d > FCCF_ADDR_MAX)
@@ -795,6 +919,13 @@ int fccf_feed(fccf *n, const uint8_t *data, uint32_t len)
             rx_reset(n);
             n->stat.frames++;
             frames++;
+        } else if (r == -3) {
+            /* 不支持的功能: 单独计数与上报, 不做坏帧救帧 */
+            n->stat.unsupported++;
+            if (!reported) {
+                reported = true;
+                emit_error(n, FCCF_ERR_UNSUPPORTED);
+            }
         } else if (r < 0) {
             if (r == -2)
                 n->stat.drop++;

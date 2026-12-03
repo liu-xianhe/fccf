@@ -6,7 +6,14 @@
 module fccf_top #(
     parameter integer RX_BUF_SIZE  = 64,
     parameter integer IDLE_CYCLES  = 0,
-    parameter integer RESYNC_TRIES = 4
+    parameter integer RESYNC_TRIES = 4,
+    // 功能裁剪（同时作用于 RX 与 TX），0 = 关闭
+    parameter integer ENABLE_ADDR  = 1,
+    parameter integer ENABLE_SRC   = 1,
+    parameter integer ENABLE_ECHO  = 1,
+    parameter integer ENABLE_CRC16 = 1,
+    parameter integer ENABLE_CRC32 = 1,
+    parameter integer ENABLE_LONG  = 1
 )(
     input  wire        clk,
     input  wire        rst_n,
@@ -36,6 +43,7 @@ module fccf_top #(
     output wire [31:0] rx_stat_bad,
     output wire [31:0] rx_stat_drop,
     output wire [31:0] rx_stat_resync,
+    output wire [31:0] rx_stat_unsupported,
 
     // ---- 发送侧 ----
     input  wire        tx_req_valid,
@@ -64,7 +72,13 @@ module fccf_top #(
     fccf_rx #(
         .RX_BUF_SIZE (RX_BUF_SIZE),
         .IDLE_CYCLES (IDLE_CYCLES),
-        .RESYNC_TRIES(RESYNC_TRIES)
+        .RESYNC_TRIES(RESYNC_TRIES),
+        .ENABLE_ADDR (ENABLE_ADDR),
+        .ENABLE_SRC  (ENABLE_SRC),
+        .ENABLE_ECHO (ENABLE_ECHO),
+        .ENABLE_CRC16(ENABLE_CRC16),
+        .ENABLE_CRC32(ENABLE_CRC32),
+        .ENABLE_LONG (ENABLE_LONG)
     ) u_rx (
         .clk           (clk),
         .rst_n         (rst_n),
@@ -91,10 +105,18 @@ module fccf_top #(
         .stat_frames    (rx_stat_frames),
         .stat_bad       (rx_stat_bad),
         .stat_drop      (rx_stat_drop),
-        .stat_resync    (rx_stat_resync)
+        .stat_resync    (rx_stat_resync),
+        .stat_unsupported(rx_stat_unsupported)
     );
 
-    fccf_tx u_tx (
+    fccf_tx #(
+        .ENABLE_ADDR (ENABLE_ADDR),
+        .ENABLE_SRC  (ENABLE_SRC),
+        .ENABLE_ECHO (ENABLE_ECHO),
+        .ENABLE_CRC16(ENABLE_CRC16),
+        .ENABLE_CRC32(ENABLE_CRC32),
+        .ENABLE_LONG (ENABLE_LONG)
+    ) u_tx (
         .clk             (clk),
         .rst_n           (rst_n),
         .req_valid       (tx_req_valid),

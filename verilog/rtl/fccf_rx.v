@@ -16,7 +16,15 @@
 module fccf_rx #(
     parameter integer RX_BUF_SIZE  = 64,   // 最大整帧字节数
     parameter integer IDLE_CYCLES  = 0,   // 半帧静默超时时钟数, 0 = 关闭
-    parameter integer RESYNC_TRIES = 4    // 坏帧内最多重同步几次, 0 = 关闭救帧
+    parameter integer RESYNC_TRIES = 4,   // 坏帧内最多重同步几次, 0 = 关闭救帧
+    // 功能裁剪: 0 = 关闭。关闭 CRC16/CRC32 时不例化对应累加器(省资源);
+    // 收到置位对应控制位的帧 -> err_code = FCCF_ERR_UNSUPPORTED, 整帧丢弃。
+    parameter integer ENABLE_ADDR  = 1,
+    parameter integer ENABLE_SRC   = 1,
+    parameter integer ENABLE_ECHO  = 1,
+    parameter integer ENABLE_CRC16 = 1,
+    parameter integer ENABLE_CRC32 = 1,
+    parameter integer ENABLE_LONG  = 1
 )(
     input  wire        clk,
     input  wire        rst_n,
@@ -55,7 +63,8 @@ module fccf_rx #(
     output reg  [31:0] stat_frames,
     output reg  [31:0] stat_bad,
     output reg  [31:0] stat_drop,
-    output reg  [31:0] stat_resync
+    output reg  [31:0] stat_resync,
+    output reg  [31:0] stat_unsupported
 );
 
     localparam [3:0] ST_HEAD = 4'd0,
@@ -97,14 +106,25 @@ module fccf_rx #(
     wire [15:0] crc16_val;
     wire [31:0] crc32_val;
 
-    fccf_crc16_acc u_crc16 (
-        .clk(clk), .rst_n(rst_n),
-        .en(crc_en), .restart(crc_restart), .din(crc_din), .crc(crc16_val)
-    );
-    fccf_crc32_acc u_crc32 (
-        .clk(clk), .rst_n(rst_n),
-        .en(crc_en), .restart(crc_restart), .din(crc_din), .crc(crc32_val)
-    );
+    // 按裁剪开关例化累加器：关闭时输出常量 0，综合器不会生出对应逻辑
+    generate
+        if (ENABLE_CRC16) begin : g_crc16
+            fccf_crc16_acc u_crc16 (
+                .clk(clk), .rst_n(rst_n),
+                .en(crc_en), .restart(crc_restart), .din(crc_din), .crc(crc16_val)
+            );
+        end else begin : g_no_crc16
+            assign crc16_val = 16'h0000;
+        end
+        if (ENABLE_CRC32) begin : g_crc32
+            fccf_crc32_acc u_crc32 (
+                .clk(clk), .rst_n(rst_n),
+                .en(crc_en), .restart(crc_restart), .din(crc_din), .crc(crc32_val)
+            );
+        end else begin : g_no_crc32
+            assign crc32_val = 32'h0000;
+        end
+    endgenerate
 
     function [31:0] width_bytes;
         input [1:0] c;
@@ -126,13 +146,31 @@ module fccf_rx #(
         end
     endfunction
 
+    // 控制字是否触碰被裁剪掉的功能（功能裁剪开关为 0 的位）
+    function ctrl_unsupported;
+        input [7:0] cb;
+        reg [31:0] ls;
+        begin
+            ls = width_bytes(cb[1:0]);
+            ctrl_unsupported = 1'b0;
+            if (!ENABLE_ADDR && cb[4]) ctrl_unsupported = 1'b1;
+            if (!ENABLE_SRC  && cb[7]) ctrl_unsupported = 1'b1;
+            if (!ENABLE_ECHO && cb[5]) ctrl_unsupported = 1'b1;
+            if (!ENABLE_LONG && ls == 32'd4) ctrl_unsupported = 1'b1;
+            if (cb[6]) begin
+                if (ls == 32'd4 && !ENABLE_CRC32) ctrl_unsupported = 1'b1;
+                if (ls != 32'd4 && !ENABLE_CRC16) ctrl_unsupported = 1'b1;
+            end
+        end
+    endfunction
+
     // ---- 输入字节选择：正常收 din，或重放 frame_buf 里的候选帧 ----
     wire       byte_fire = (state == RS_RUN) && (replay_active || din_valid);
     wire [7:0] b         = replay_active ? frame_buf[replay_idx] : din;
     assign din_ready = (state == RS_RUN) && !replay_active;
 
     // 临时量（always 内用阻塞赋值当组合中间值）
-    reg        fail_pending, fail_is_over, frame_done;
+    reg        fail_pending, fail_is_over, frame_done, unsupported_pending;
     reg [31:0] wvalue;
     reg [15:0] scan_end;
     reg        found;
@@ -261,6 +299,7 @@ module fccf_rx #(
             stat_bad     <= 32'd0;
             stat_drop    <= 32'd0;
             stat_resync  <= 32'd0;
+            stat_unsupported <= 32'd0;
             crc_en       <= 1'b0;
             crc_restart  <= 1'b0;
             crc_din      <= 8'h00;
@@ -280,6 +319,7 @@ module fccf_rx #(
             fail_pending = 1'b0;
             fail_is_over = 1'b0;
             frame_done   = 1'b0;
+            unsupported_pending = 1'b0;
             wvalue       = 32'd0;
             scan_end     = pos + 16'd1;
             found        = 1'b0;
@@ -330,6 +370,24 @@ module fccf_rx #(
                                     len_size  <= 32'd0;
                                     ctrl      <= 8'h00;
                                     value     <= 32'd0;
+                                    f_cmd     <= 32'd0;
+                                    f_dst     <= 16'd0;
+                                    f_src     <= 16'd0;
+                                    f_len     <= 32'd0;
+                                    crc_en    <= 1'b0;
+                                end
+                                else if (ctrl_unsupported(b)) begin
+                                    // 功能裁剪：控制字请求了关闭的功能 -> UNSUPPORTED
+                                    // 整帧丢弃，不做坏帧重同步（与软件版 -3 对齐）
+                                    unsupported_pending = 1'b1;
+                                    st        <= ST_HEAD;
+                                    pos       <= 16'd0;
+                                    need      <= 32'd0;
+                                    value     <= 32'd0;
+                                    data_len  <= 32'd0;
+                                    user_size <= 32'd0;
+                                    len_size  <= 32'd0;
+                                    ctrl      <= 8'h00;
                                     f_cmd     <= 32'd0;
                                     f_dst     <= 16'd0;
                                     f_src     <= 16'd0;
@@ -504,7 +562,15 @@ module fccf_rx #(
                     state <= RS_RUN;
             end
 
-            // ---- 统一后处理：坏帧 / 帧完成 ----
+            // ---- 统一后处理：不支持 / 坏帧 / 帧完成 ----
+            if (unsupported_pending) begin
+                stat_unsupported <= stat_unsupported + 32'd1;
+                err_valid <= 1'b1;
+                err_code  <= `FCCF_ERR_UNSUPPORTED;
+                replay_active <= 1'b0;
+                replay_tries  <= 8'd0;
+            end
+
             if (fail_pending) begin
                 if (fail_is_over)
                     stat_drop <= stat_drop + 32'd1;

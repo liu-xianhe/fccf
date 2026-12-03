@@ -14,7 +14,7 @@
 
 ```bash
 # 工程根目录下
-./verilog/run.sh            # iverilog 仿真 43 条断言 + 与 C 编码器逐字节 diff
+./verilog/run.sh            # iverilog 仿真 49 + 12 条断言 + 与 C 编码器逐字节 diff
 ./verilog/run.sh sim        # 只跑仿真
 ./verilog/run.sh clean      # 清产物
 
@@ -39,7 +39,8 @@ make -f verilog/Makefile all
 | `rtl/fccf_tx.v` | 帧编码器：帧描述 + 数据流 → 字节流 |
 | `rtl/fccf_rx.v` | 帧解析器：字节流 → 帧描述 + 数据流 |
 | `rtl/fccf_top.v` | 顶层封装（RX + TX，共用 clk/rst_n，互不干扰） |
-| `tb/tb_fccf.v` | 统一 testbench：43 条断言、VCD、向量日志 |
+| `tb/tb_fccf.v` | 统一 testbench：49 条断言、VCD、向量日志 |
+| `tb/tb_trim.v` | 功能裁剪 testbench：12 条断言 |
 | `tb/gen_vectors.c` | 用 C 公开 API 生成参考字节流 |
 | `run.sh` / `Makefile` | 编译、仿真、交叉验证 |
 
@@ -52,6 +53,8 @@ make -f verilog/Makefile all
 | `RX_BUF_SIZE` | `64` | 接收缓冲字节数，也是允许的最大整帧长度（含帧头与 CRC）。必须 ≥ 4 |
 | `IDLE_CYCLES` | `0` | 半帧静默超时的时钟拍数，`0` = 关闭。换算：`frame_idle_ms × f_clk / 1000`（例：100 ms @ 100 MHz → `10_000_000`） |
 | `RESYNC_TRIES` | `4` | 一个坏帧内最多重同步几次，`0` = 关闭救帧 |
+| `ENABLE_ADDR` / `ENABLE_SRC` / `ENABLE_ECHO` | `1` | 功能裁剪：地址段 / 源地址 / 回显，`0` = 关闭 |
+| `ENABLE_CRC16` / `ENABLE_CRC32` / `ENABLE_LONG` | `1` | 功能裁剪：CRC16 / CRC32 / 4 字节长度，`0` = 关闭 |
 
 ---
 
@@ -66,18 +69,18 @@ make -f verilog/Makefile all
 | --- | --- | --- | --- |
 | `cfg_require_crc` | in | 1 | 严格模式：拒收控制字节不带 CRC 的候选帧 |
 | `cfg_addr_check` | in | 1 | 1 = 按 `cfg_addr` 过滤目标地址 |
-| `cfg_addr` | in | 24 | 本机地址 |
+| `cfg_addr` | in | 16 | 本机地址 |
 | `cfg_resync_en` | in | 1 | 1 = 坏帧内尝试重同步救帧 |
 | `din` / `din_valid` / `din_ready` | in/out | 8/1/1 | 接收字节流 |
 | `frame_valid` | out | 1 | 帧收齐且校验通过，**单拍脉冲** |
 | `frame_cmd` | out | 32 | 指令值（无指令字段时为 0） |
-| `frame_dst` / `frame_src` | out | 24 | 目标 / 源地址 |
+| `frame_dst` / `frame_src` | out | 16 | 目标 / 源地址 |
 | `frame_echo` | out | 1 | 控制字节 bit5 |
 | `frame_has_cmd` | out | 1 | 是否存在指令字段（区分「指令值为 0」和「无指令」） |
 | `frame_len` | out | 32 | 数据域字节数 |
 | `dout` / `dout_valid` / `dout_ready` / `dout_last` | out/in | 8/1/1/1 | 数据域输出流 |
-| `err_valid` / `err_code` | out | 1/8 | 本地错误脉冲，当前固定 `0x04`（FRAME） |
-| `stat_frames` / `stat_bad` / `stat_drop` / `stat_resync` | out | 32×4 | 只增计数器 |
+| `err_valid` / `err_code` | out | 1/8 | 本地错误脉冲：`0x04` FRAME 或 `0x12` UNSUPPORTED（功能被裁） |
+| `stat_frames` / `stat_bad` / `stat_drop` / `stat_resync` / `stat_unsupported` | out | 32×5 | 只增计数器（`unsupported` = 收到被裁功能控制位的帧数） |
 
 时序：
 
@@ -182,7 +185,7 @@ v0.4.3 及以前帧尾是高字节先发，v0.4.4 起改为小端；v0.5 起 4 �
 
 ## 测试
 
-`tb/tb_fccf.v` 共 43 条断言，分四组：
+`tb/tb_fccf.v` 共 49 条断言，分四组：
 
 - **RX 向量（1–10）**：README 全部帧示例、CRC 对错、主从地址、裸数据、2 字节指令、`AF 00` 静默、一包两帧。
 - **抗干扰（11–19）**：严格模式、4 KB 伪随机噪声、超长声明不吞真帧、坏帧救真帧 / 关闭救帧、
@@ -192,6 +195,33 @@ v0.4.3 及以前帧尾是高字节先发，v0.4.4 起改为小端；v0.5 起 4 �
 
 交叉验证：`tb/gen_vectors.c` 用 C 公开 API `fccf_send_cmd_data()` 编码同样 8 组请求，
 `run.sh` 把它的输出与 testbench dump 的 `sim/tx_vectors.log` 做 `diff -u`，结果必须完全一致。
+
+另有 `tb/tb_trim.v`（12 条断言）验证功能裁剪：实例化全部功能关闭的 `fccf_rx` / `fccf_tx`，
+检查收到 `addr_en` / `echo` / `crc` 等控制位时报 `err_code = 0x12`、`stat_unsupported` 递增、
+不出帧；全裁剪下无功能帧仍可正常收；TX 请求全功能时降级为 `AF 04 05`。`run.sh` 已自动包含它。
+
+## 功能裁剪（Verilog）
+
+6 个 parameter 同时作用于 `fccf_rx` / `fccf_tx` / `fccf_top`，默认全开、帧格式不变：
+
+| parameter | 关闭后行为 |
+| --- | --- |
+| `ENABLE_ADDR` | RX 收到 `addr_en=1` 报 `0x12`；TX 不生成地址段 |
+| `ENABLE_SRC` | RX 收到 `m_s=1` 报 `0x12`；TX 不生成源地址 |
+| `ENABLE_ECHO` | RX 收到 `echo=1` 报 `0x12`；TX 不置回显位 |
+| `ENABLE_CRC16` | RX 收到短数据带 CRC 报 `0x12`；TX 该帧不带校验；**不例化 CRC16 累加器** |
+| `ENABLE_CRC32` | RX 收到 4 字节长度 + CRC 报 `0x12`；TX 该帧不带校验；**不例化 CRC32 累加器** |
+| `ENABLE_LONG` | RX 收到 4 字节长度字段报 `0x12`；TX 无法编码超长帧 |
+
+CRC 累加器用 `generate if` 按开关条件例化，关闭时输出常量 0，综合器不会生成对应逻辑，
+从而真正节省 LUT / FF。示例：
+
+```verilog
+fccf_rx #(
+    .RX_BUF_SIZE(64),
+    .ENABLE_CRC32(0), .ENABLE_LONG(0)   // 只要短数据 + CRC16
+) u_rx ( ... );
+```
 
 > 已知限制：RTL 尚未做综合 / 时序收敛 / 上板联调；`REPLAY` 扫描是 `RX_BUF_SIZE` 次比较的
 > 并行展开，缓冲配得很大时会增加组合逻辑面积，可按需要改成逐级扫描。

@@ -1,6 +1,6 @@
 # FCCF API 参考
 
-对应协议 **v0.5**（2 字节地址 + 条件 CRC32 + 全字段小端）、软件接口 **v0.4.2**，实现见 `c/src/fccf.h`、`zig/fccf.zig`、
+对应协议 **v0.5**（2 字节地址 + 条件 CRC32 + 全字段小端）、软件接口 **v0.6**（含编译期功能裁剪），实现见 `c/src/fccf.h`、`zig/fccf.zig`、
 `rust/src/lib.rs`、`python/fccf.py`。
 四套软件实现语义一致，编码结果逐字节相同，可按项目语言任选其一。
 **Verilog IP 核**（[verilog/README.md](../verilog/README.md)）只做帧编解码，不含事务层，接口是 `valid/ready` 字节流。
@@ -85,21 +85,24 @@
 
 ### 本地返回码（API 层）
 
-| 含义 | C `fccf_status` | Zig `Error` | Rust `Error` |
-| --- | --- | --- | --- |
-| 成功 | `FCCF_OK` (0) | — | `Ok(())` |
-| 参数非法 | `FCCF_BAD_ARG` (-1) | `BadArg` | `BadArg` |
-| 缓冲不足 / 绑定表满 | `FCCF_NO_SPACE` (-2) | `NoSpace` | `NoSpace` |
-| 已有在途事务 | `FCCF_TX_BUSY` (-3) | `TxBusy` | `Busy` |
-| 发送出口为空 | `FCCF_NO_WRITE` (-4) | `NoWrite` | `NoWrite` |
+| 含义 | C `fccf_status` | Zig `Error` | Rust `Error` | Python `Status` |
+| --- | --- | --- | --- | --- |
+| 成功 | `FCCF_OK` (0) | — | `Ok(())` | `OK` |
+| 参数非法 | `FCCF_BAD_ARG` (-1) | `BadArg` | `BadArg` | `BAD_ARG` |
+| 缓冲不足 / 绑定表满 | `FCCF_NO_SPACE` (-2) | `NoSpace` | `NoSpace` | `NO_SPACE` |
+| 已有在途事务 | `FCCF_TX_BUSY` (-3) | `TxBusy` | `Busy` | `TX_BUSY` |
+| 发送出口为空 | `FCCF_NO_WRITE` (-4) | `NoWrite` | `NoWrite` | `NO_WRITE` |
+| 请求了被裁剪的功能 | `FCCF_DISABLED` (-5) | `Disabled` | `Disabled` | —（Python 不做裁剪） |
 
 Rust 的绑定表是 `Vec`，不会因条数返回 `NoSpace`（只用于缓冲不足）；C / Zig 是定长表。
+`Disabled` 只在发送超长数据而 `LONG` 被裁剪时出现；其它被裁功能在发送侧自动降级，不报错。
+Python 版始终启用全部功能、不做裁剪，因此没有 `DISABLED` 返回码。
 
 ### 协议错误码（应答里，或错误绑定上报）
 
 见 [README · 错误码](../README.md#错误码)。常用：
 `0x00` 成功、`0x01` 未知指令、`0x02` 参数非法、`0x03` 忙、`0x04` 帧/CRC 错、
-`0x05` 应答超时（主机本地）、`0x06` 帧被丢弃、`0x10~0x13` 数据类、`0x20~0x23` 资源类、`0x7F` 未指定。
+`0x05` 应答超时（主机本地）、`0x06` 帧被丢弃、`0x10~0x13` 数据类（`0x12` = 不支持的功能）、`0x20~0x23` 资源类、`0x7F` 未指定。
 
 ---
 
@@ -617,7 +620,7 @@ pub struct Config<'a> {
 | `feed_byte(b) -> bool` | 收齐一帧返回 `true` |
 | `poll(now_ms)` | 驱动重发 / 超时 / 半帧静默丢弃 |
 | `busy() -> bool` / `abort()` | 事务状态 / 放弃事务 |
-| `stats() -> Stats` | 抗干扰统计快照（`frames` / `bad` / `drop` / `resync`） |
+| `stats() -> Stats` | 抗干扰统计快照（`frames` / `bad` / `drop` / `resync` / `unsupported`）；Python 无 `unsupported` 字段 |
 
 Rust 的闭包拿不到 `&mut Node`，天然不会重入 `feed` / `poll`，无需额外保护。
 
@@ -756,7 +759,36 @@ assert sent[0].hex(" ").upper() == "AF 25 05 01 00"
 
 ---
 
-## 8. 四语言对照
+
+## 8. 功能裁剪（编译期）
+
+6 个开关默认全开，帧格式不变；关闭后 RX 收到对应控制位上报 `FCCF_ERR_UNSUPPORTED`，TX 自动降级。
+完整语义与依赖关系见 [README · 功能裁剪](../README.md#功能裁剪)。
+**Python 版不做裁剪**：解释型语言裁剪不改变产物体积，故始终全功能开启，无开关、无 `Disabled` / `unsupported`。
+
+| 语言 | 开关入口 | 关闭示例 |
+| --- | --- | --- |
+| C | 编译期 `-D` 宏 | `-DFCCF_FEAT_CRC32=0 -DFCCF_FEAT_LONG=0` |
+| Zig | `fccf.zig` 顶部 `pub const feat_*` | `pub const feat_crc32 = false;` |
+| Rust | Cargo features | `cargo build --no-default-features --features feat-crc16` |
+| Verilog | module parameter | `fccf_rx #(.ENABLE_CRC32(0)) u_rx(...)` |
+
+| C 宏 | Zig 常量 | Rust feature | Verilog parameter |
+| --- | --- | --- | --- |
+| `FCCF_FEAT_ADDR` | `feat_addr` | `feat-addr` | `ENABLE_ADDR` |
+| `FCCF_FEAT_SRC` | `feat_src` | `feat-src` | `ENABLE_SRC` |
+| `FCCF_FEAT_ECHO` | `feat_echo` | `feat-echo` | `ENABLE_ECHO` |
+| `FCCF_FEAT_CRC16` | `feat_crc16` | `feat-crc16` | `ENABLE_CRC16` |
+| `FCCF_FEAT_CRC32` | `feat_crc32` | `feat-crc32` | `ENABLE_CRC32` |
+| `FCCF_FEAT_LONG` | `feat_long` | `feat-long` | `ENABLE_LONG` |
+
+接收侧通过 `fccf_bind_error(FCCF_ERR_UNSUPPORTED, …)` 观察；`stats.unsupported` 计数。
+Verilog 侧通过 `err_code == 8'h12` 与 `stat_unsupported` 观察。
+CRC 累加器按开关条件例化：C 用 `#if` 去掉查表与函数，Verilog 用 `generate if`。
+
+---
+
+## 9. 四语言对照
 
 | 能力 | C | Zig | Rust | Python |
 | --- | --- | --- | --- | --- |
@@ -784,9 +816,9 @@ assert sent[0].hex(" ").upper() == "AF 25 05 01 00"
 
 ---
 
-## 9. 典型用法配方
+## 10. 典型用法配方
 
-### 9.1 主机请求 → 收应答
+### 10.1 主机请求 → 收应答
 
 ```c
 if (!fccf_busy(&node))
@@ -797,17 +829,17 @@ if (!fccf_busy(&node))
 不带参数时用 `fccf_send_cmd(&node, target, cmd)`。
 重发是自动的：`poll` 每 10 ms 重新发一次原帧，共 5 次，之后上报 `0x05`。
 
-### 9.2 从机应答
+### 10.2 从机应答
 
 在指令回调里填 `resp` 即可，库会按请求的 `echo` 位决定回显应答还是 `"OK"`/`"ER"`。
 未绑定的指令号自动回 `0x01`。
 
-### 9.3 多节点轮询
+### 10.3 多节点轮询
 
 一个主机依次对每个地址调用 `send_cmd`，等 `on_reply` 或超时回调后再发下一个。
 不要并发——单工事务模型，第二次发送会返回 `FCCF_TX_BUSY`。
 
-### 9.4 只发一次（关闭重发）
+### 10.4 只发一次（关闭重发）
 
 ```c
 cfg.timeout_ms      = 20;
@@ -817,17 +849,17 @@ cfg.retry_budget_ms = 20;   /* 预算 = 单轮超时 → 到点直接判超时, 
 `poll` 先判单轮超时、再判预算，两者相等时不会重发，直接上报 `0x05`。
 要做到**流水线**则不能靠这个开关，得走应用层 FIFO + 指令号配对。
 
-### 9.5 只在必要时启用去重
+### 10.5 只在必要时启用去重
 
 不给 `dup_buf` 就不去重：重发会让非幂等指令执行多次。
 给了 `dup_buf` 后，60 ms 内逐字节相同的请求只执行一次、直接回缓存应答。
 
-### 9.6 自定义错误码
+### 10.6 自定义错误码
 
 `resp->code` 直接用协议码（`FCCF_ERR_*`）。应用私有原因用 `0x30~0x6F` 区间，
 未知码对端会按 `0x7F` 处理但原样上报。要单独处理某个私有码，`fccf_bind_error(0x30, …)` 即可。
 
-### 9.7 抗干扰调参（总线不干净时）
+### 10.7 抗干扰调参（总线不干净时）
 
 ```c
 cfg.crc         = true;   /* 底线：没有 CRC 就没有抗干扰 */
@@ -849,7 +881,7 @@ cfg.resync_tries  = 4;    /* 坏帧里找 0xAF 救帧; 设为 0 则坏帧直接�
 
 ---
 
-## 10. 集成检查清单
+## 11. 集成检查清单
 
 - [ ] `poll` 周期 ≤ `timeout_ms / 2`（默认 5 ms 以内，建议 1 ms）
 - [ ] `now_ms` 单调递增；回绕安全（无符号差值）

@@ -34,7 +34,7 @@ module tb_fccf;
     reg        rx_dout_ready = 1'b1;
     wire       rx_err_valid;
     wire [7:0] rx_err_code;
-    wire [31:0] rx_stat_frames, rx_stat_bad, rx_stat_drop, rx_stat_resync;
+    wire [31:0] rx_stat_frames, rx_stat_bad, rx_stat_drop, rx_stat_resync, rx_stat_unsupported;
 
     reg        tx_req_valid = 1'b0;
     wire       tx_req_ready;
@@ -69,6 +69,7 @@ module tb_fccf;
         .rx_err_valid(rx_err_valid), .rx_err_code(rx_err_code),
         .rx_stat_frames(rx_stat_frames), .rx_stat_bad(rx_stat_bad),
         .rx_stat_drop(rx_stat_drop), .rx_stat_resync(rx_stat_resync),
+        .rx_stat_unsupported(rx_stat_unsupported),
         .tx_req_valid(tx_req_valid), .tx_req_ready(tx_req_ready),
         .tx_req_dst(tx_req_dst), .tx_req_src(tx_req_src),
         .tx_req_addr_en(tx_req_addr_en), .tx_req_with_src(tx_req_with_src),

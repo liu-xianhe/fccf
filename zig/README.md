@@ -146,7 +146,7 @@ pub fn init(cfg: Config) Error!Node
 ```
 
 校验：`tx_buf.len < tx_min` 或 `rx_buf.len < rx_min` → `BadArg`；`addr > 0xFFFE` → `BadArg`；
-`write == null` → `NoWrite`。
+`write == null` → `NoWrite`；关闭 `LONG` 时发超长数据返回 `Disabled`。
 
 ### 接收处理绑定
 
@@ -278,7 +278,7 @@ fccf.frameLen(&.{ 0xAF, 0x41 });              // null: 声明了长度域但还�
 ### 本地错误集
 
 ```zig
-pub const Error = error{ BadArg, NoSpace, TxBusy, NoWrite };
+pub const Error = error{ BadArg, NoSpace, TxBusy, NoWrite, Disabled };
 ```
 
 ### 协议错误码
@@ -298,6 +298,8 @@ resp.code = fccf.Err.timeout;      // 0x05 主机本地: 重发用尽
 ---
 
 ## 常量
+
+功能裁剪开关：`fccf.zig` 顶部的 `pub const feat_addr` / `feat_src` / `feat_echo` / `feat_crc16` / `feat_crc32` / `feat_long`，默认全 `true`，改为 `false` 即关闭（comptime 常量会被编译器剔除未走分支）。
 
 | 常量 | 值 |
 | --- | --- |
