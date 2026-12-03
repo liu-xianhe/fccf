@@ -4,7 +4,7 @@ FCCF v0.4 的 Zig 实现，单文件、零依赖，只需要 Zig 标准库。
 
 | 文件 | 作用 |
 | --- | --- |
-| `fccf.zig` | 协议常量、`Config`、`Node`（编解码 + 节点逻辑）、`crc16`，以及 20 条测试 |
+| `fccf.zig` | 协议常量、`Config`、`Node`（编解码 + 节点逻辑）、`crc16`、`frameLen`，以及 24 条测试 |
 
 没有 `build.zig`，直接 `@import` 源文件即可：
 
@@ -107,10 +107,13 @@ pub const Config = struct {
     dst: u32 = 0,               // 默认对端地址
     crc: bool = true,           // 帧尾 CRC16
     echo: bool = true,          // 请求是否要求指令回显
+    require_crc: bool = false,  // 严格模式: 只认带 CRC 的帧
     timeout: u32 = 10,          // 单轮超时 ms
     retry_budget: u32 = 50,     // 事务总预算 ms
-    tx_buf: []u8,               // 必填, 同时用作重发副本
-    rx_buf: []u8,               // 必填, len >= 2
+    frame_idle: u32 = 100,      // 半帧静默超时 ms, 0 = 关闭
+    resync_tries: u32 = 4,      // 坏帧内最多重同步几次, 0 = 关闭救帧
+    tx_buf: []u8,               // 必填, 同时用作重发副本, len >= 6
+    rx_buf: []u8,               // 必填, len >= 4
     dup_buf: ?[]u8 = null,      // 可选, 给了才启用重发去重
     write: ?WriteFn = null,     // 必填
     ctx: ?*anyopaque = null,    // 透传给 write
@@ -121,9 +124,12 @@ pub const Config = struct {
 | --- | --- |
 | `addr` / `dst` | 地址 `0` 表示不启用地址段；`dst` 传 0 的发送会用 `cfg.dst` |
 | `crc` / `echo` | 主从两端需一致；混挂老固件时从机可能不支持 `echo` |
+| `require_crc` | 只接受控制字节带 CRC 的帧；`crc = false` 时自动关闭 |
 | `timeout` / `retry_budget` | 传 0 取默认；`retry_budget < timeout` 会被抬到 `timeout` |
-| `tx_buf` | 长度 ≥ 最长帧；重发与下次编码都会覆盖内容 |
-| `rx_buf` | 长度 ≥ 最长帧，且至少 2 字节 |
+| `frame_idle` | 半帧断流多久丢弃；低波特率要放大到超过一帧传输时间 |
+| `resync_tries` | 坏帧里最多找几次 `0xAF` 救帧；`0` = 关闭 |
+| `tx_buf` | 长度 ≥ 最长帧且 ≥ `tx_min`(6)；重发与下次编码都会覆盖内容 |
+| `rx_buf` | 长度 ≥ 最长帧且 ≥ `rx_min`(4) |
 | `dup_buf` | 不给就不去重，重发会让非幂等指令执行多次 |
 | `write` | `fn (?*anyopaque, []const u8) void`，为空时 `init` 返回 `NoWrite` |
 
@@ -139,7 +145,7 @@ pub const Config = struct {
 pub fn init(cfg: Config) Error!Node
 ```
 
-校验：`tx_buf.len == 0` 或 `rx_buf.len < 2` → `BadArg`；`addr > 0xFFFFFE` → `BadArg`；
+校验：`tx_buf.len < tx_min` 或 `rx_buf.len < rx_min` → `BadArg`；`addr > 0xFFFFFE` → `BadArg`；
 `write == null` → `NoWrite`。
 
 ### 接收处理绑定
@@ -201,10 +207,69 @@ pub fn feed(self: *Node, bytes: []const u8) u32;  // 返回完成的帧数
 pub fn poll(self: *Node, now: u32) void;          // 建议 1 ms 一次
 pub fn busy(self: *const Node) bool;
 pub fn abort(self: *Node) void;
+pub fn stats(self: *const Node) Stats;            // 抗干扰统计快照
 ```
 
 `poll` 用单调递增毫秒计数，内部用 `-%` 处理回绕。默认参数下 `t=0` 首发、
 `t=10/20/30/40` 各重发一次、`t=50` 判超时并触发 `Err.timeout` 绑定。
+
+抗干扰行为：
+
+- 长度域一解出来就和 `rx_buf.len` 比对，装不下立刻判坏帧。
+- 坏帧先重同步（从帧头之后找下一个 `0xAF` 重放），救出夹在里面的真帧。
+- 一次 `feed` 内最多上报一次 `Err.frame`。
+- 回调（含 `write`）里重入 `feed` / `poll` 会被忽略。
+- 空控制字 `AF 00` 静默丢弃：不触发回调、不应答、不报错、不计数。
+- 数据域里的 `0xAF` 只当数据；只有所在帧已判坏时才会被当候选帧头重放。
+- `poll` 丢弃断流超过 `frame_idle` 的残帧，计入 `drop`。
+
+```zig
+const st = node.stats();
+// st.frames 收齐的帧; st.bad 结构/CRC 错; st.drop 超长或半帧超时; st.resync 重同步次数
+```
+
+### 帧长预判：`fccf.frameLen`
+
+```zig
+pub fn frameLen(bytes: []const u8) ?usize
+```
+
+给定「已经收到了 `bytes` 这一段前缀」，返回整帧一共该有多少字节（含帧头与 CRC）；
+信息不足（长度域都没收全）、帧头不对、或字段非法时返回 `null`。
+
+纯函数，**不读也不改** `Node` 的解析状态，适合放在 USART 中断里做"这帧收完了没有"的判断：
+
+```zig
+var buf: [256]u8 = undefined;
+var len: usize = 0;
+
+// 中断里每收到一个字节调一次
+fn onRxByte(b: u8) void {
+    buf[len] = b;
+    len += 1;
+    if (fccf.frameLen(buf[0..len])) |total| {
+        if (len == total) {          // 收满整帧
+            _ = node.feed(buf[0..len]);   // 交给库解析
+            len = 0;
+        }
+    } else if (len >= buf.len) {     // 头部就非法, 或缓冲要溢出了
+        len = 0;                     // 丢弃, 重新找帧头
+    }
+}
+```
+
+规则与编解码完全一致：多字节字段小端，`ctrl` 的宽度编码决定指令 / 长度字段的大小，
+`ctrl_addr_en` 与 `ctrl_m_s` 各加 3 字节地址，`ctrl_crc` 加 2 字节。
+
+长度域未收全时返回 `null`（算不出来），收全之后即使数据还没到，也能立刻给出目标长度——
+这正是「预分配 / 提前判断超长帧」需要的语义：
+
+```zig
+fccf.frameLen(&.{ 0xAF, 0x05, 0x01, 0xFF });  // 259: 2 + 1 指令 + 1 长度 + 255 数据
+fccf.frameLen(&.{ 0xAF, 0x41 });              // null: 声明了长度域但还没收到
+```
+
+注意它只回答"该收多少"，不做 CRC 校验、不判断该帧是否发给本机——那些由 `feed` 负责。
 
 ---
 
@@ -240,6 +305,8 @@ resp.code = fccf.Err.timeout;      // 0x05 主机本地: 重发用尽
 | `ctrl_m_s` / `ctrl_crc` / `ctrl_echo` / `ctrl_addr_en` | `0x80` / `0x40` / `0x20` / `0x10` |
 | `user_pos` / `len_pos` | `2` / `0` |
 | `timeout_ms` / `retry_budget_ms` / `dedup_ms` | `10` / `50` / `60` |
+| `frame_idle_ms` / `resync_tries` | `100` / `4` |
+| `rx_min` / `tx_min` | `4` / `6` |
 | `addr_none` / `addr_max` / `addr_reserved` | `0` / `0xFFFFFE` / `0xFFFFFF` |
 | `cmd_slots` / `err_slots` / `err_any` | `12` / `6` / `0xFF` |
 
@@ -251,8 +318,11 @@ resp.code = fccf.Err.timeout;      // 0x05 主机本地: 重发用尽
 zig test zig/fccf.zig
 ```
 
-20 个 `test` 块，覆盖编解码、按指令绑定、用户指针、错误按码绑定、地址过滤、应答配对、
-超时重发、去重窗口。用例清单见 [../docs/TESTING.md](../docs/TESTING.md)。
+36 个 `test` 块，覆盖编解码、按指令绑定、用户指针、错误按码绑定、地址过滤、应答配对、
+超时重发、去重窗口、`frameLen` 的帧长预判（含与编码器输出的前缀一致性），
+以及抗干扰用例：严格模式、坏帧重同步、超长声明不吞真帧、4 KB 噪声不误启动、
+半帧静默丢弃、回调重入、一段噪声只报一次错。
+用例清单见 [../docs/TESTING.md](../docs/TESTING.md)。
 
 ---
 
@@ -265,6 +335,9 @@ zig test zig/fccf.zig
    处理函数里通过 `user` 拿回上下文（`@ptrCast(@alignCast(user.?))`）。
 4. **`tx_buf` 会被复用**：重发和下一次编码都会覆盖，DMA 发送需等完成再返回。
 5. **`poll` 必须周期性调用**，周期建议 ≤ `timeout / 2`。
-6. **单工事务**：同一时刻只允许一个在途请求。回调里不要发起新事务。
+6. **单工事务**：同一时刻只允许一个在途请求。回调里可以 `send*`（独占 `pending`），
+   但不要重入 `feed` / `poll`——会被忽略。
 7. 串口波特率建议 ≥ 115200；9600 下单帧传输时间已超过 10 ms 单轮超时。
 8. 绑定表是 `Node` 内的定长数组（`cmd_slots` × 2 + `err_slots`），内存紧时改这两个常量。
+9. 总线上有别的数据时打开 `require_crc`，并确认 `frame_idle` 大于最长帧的传输时间。
+   `resync_tries = 0` 可关掉救帧，坏帧只报一次 `Err.frame` 就丢弃。

@@ -45,6 +45,47 @@ static uint32_t width_bytes(uint32_t code)
     return code == FCCF_SIZE_4 ? 4u : code;
 }
 
+/* ---------------- 帧长预判 ---------------- */
+
+int fccf_frame_len(const uint8_t *data, uint32_t len)
+{
+    uint32_t us, ls, need, ulen, i;
+    uint8_t cb;
+
+    if (data == NULL || len < 2u || data[0] != FCCF_HEAD_FLAG)
+        return -1;
+
+    cb = data[1];
+    us = width_bytes((uint32_t)((cb & FCCF_USER_MASK) >> FCCF_USER_POS));
+    ls = width_bytes((uint32_t)((cb & FCCF_LEN_MASK) >> FCCF_LEN_POS));
+
+    need = 2u;
+    if (cb & FCCF_CTRL_ADDR_EN)
+        need += FCCF_ADDR_BYTES;
+    if (cb & FCCF_CTRL_M_S)
+        need += FCCF_ADDR_BYTES;
+    need += us; /* 指令字段 */
+
+    if (len < need + ls) /* 长度域还没收全, 算不出来 */
+        return -1;
+
+    ulen = 0;
+    for (i = 0; i < ls; i++)
+        ulen |= (uint32_t)data[need + i] << (8u * i);
+
+    /* 长度域 4 字节最大 4G: 先判溢出, 再累加 */
+    if (ulen > 0xFFFFFFFFu - need - ls)
+        return -1;
+    need += ls + ulen;
+
+    if (cb & FCCF_CTRL_CRC)
+        need += 2u;
+
+    if (need > 0x7FFFFFFFu) /* 超出 int 可表达范围, 视为非法 */
+        return -1;
+    return (int)need;
+}
+
 /* ---------------- 编码 ---------------- */
 
 /* prefix >= 0 时在数据域前插入 1 字节(错误码); 返回帧长, 0 表示失败 */
@@ -111,6 +152,8 @@ static uint32_t fccf_encode(fccf *n, bool addr_en, bool with_src,
 
 /* ---------------- 解码 ---------------- */
 
+static void handle_frame(fccf *n); /* 见后: 重同步救出帧时也要走同一条处理路径 */
+
 static void rx_reset(fccf *n)
 {
     n->st = ST_HEAD;
@@ -134,61 +177,80 @@ static void go_crc(fccf *n)
     }
 }
 
-static void go_data(fccf *n)
+/* 进入数据域. 返回 false 表示声明的长度装不进接收缓冲 -> 立即判坏帧.
+ * 这一步是"不被噪声吞掉真帧"的关键: 噪声的 ctrl 字节常把长度域解释成
+ * 一个很大的数, 若无条件等齐, 后面的合法帧会全部被吃进这个假帧里. */
+static bool go_data(fccf *n)
 {
+    uint32_t tail = (n->ctrl & FCCF_CTRL_CRC) ? 2u : 0u;
+    uint32_t room = (n->cfg.rx_cap > n->pos) ? n->cfg.rx_cap - n->pos : 0u;
+
     n->frame.len = n->data_len;
-    n->frame.data = &n->cfg.rx_buf[n->pos];
+    n->frame.data = NULL;
+
+    if (room < tail || n->data_len > room - tail) {
+        /* 装不下: 这一帧作废。此时 need 已经是 0, 若把状态留在 ST_LEN/ST_USER,
+         * 下一个字节会按"字段内字节"处理, 8*(width-0) 可能等于 32 -> 左移 UB。
+         * 退回 ST_HEAD 但保留 pos, 让 rx_resync 仍能扫描已收字节。 */
+        n->st = ST_HEAD;
+        return false;
+    }
+
     if (n->data_len) {
+        n->frame.data = &n->cfg.rx_buf[n->pos];
         n->st = ST_DATA;
         n->need = n->data_len;
     } else {
         go_crc(n);
     }
+    return true;
 }
 
-static void go_len(fccf *n)
+static bool go_len(fccf *n)
 {
     if (n->len_size) {
         n->st = ST_LEN;
         n->need = n->len_size;
         n->value = 0;
-    } else {
-        n->data_len = 0;
-        go_data(n);
+        return true;
     }
+    n->data_len = 0;
+    return go_data(n);
 }
 
-static void go_user(fccf *n)
+static bool go_user(fccf *n)
 {
     if (n->user_size) {
         n->st = ST_USER;
         n->need = n->user_size;
         n->value = 0;
-    } else {
-        n->frame.cmd = 0;
-        go_len(n);
+        return true;
     }
+    n->frame.cmd = 0;
+    return go_len(n); /* data_len 为 0, 但仍可能因为放不下帧尾 CRC 而失败 */
 }
 
-static void go_src(fccf *n)
+static bool go_src(fccf *n)
 {
     if (n->ctrl & FCCF_CTRL_M_S) {
         n->st = ST_SRC;
         n->need = FCCF_ADDR_BYTES;
         n->value = 0;
-    } else {
-        n->frame.src = 0;
-        go_user(n);
+        return true;
     }
+    n->frame.src = 0;
+    return go_user(n);
 }
 
-/* 0 继续, 1 收齐一帧, -1 错误(已复位) */
+/* 0 继续, 1 收齐一帧, -1 结构/校验错误, -2 长度或容量越界.
+ * 失败时不复位解析状态(由 fccf_feed 决定重同步还是彻底复位),
+ * 这样已收字节还能被重新扫描, 救出夹在坏帧里的真帧. */
 static int rx_byte(fccf *n, uint8_t b)
 {
     if (n->st == ST_HEAD) {
         if (b != FCCF_HEAD_FLAG)
             return 0; /* 帧外字节直接丢弃 */
-        if (!n->cfg.rx_buf || n->cfg.rx_cap < 2)
+        if (!n->cfg.rx_buf || n->cfg.rx_cap < 2u)
             return -1;
         n->pos = 0;
         n->cfg.rx_buf[n->pos++] = b;
@@ -196,14 +258,31 @@ static int rx_byte(fccf *n, uint8_t b)
         return 0;
     }
 
-    if (!n->cfg.rx_buf || n->pos >= n->cfg.rx_cap) { /* 超长帧: 丢弃并重新同步 */
-        rx_reset(n);
+    if (n->pos >= n->cfg.rx_cap) /* 兜底: 长度预判已挡住超长帧, 正常不会到这 */
+        return -2;
+    n->cfg.rx_buf[n->pos++] = b;
+
+    /* 自检: 除 ST_CTRL(此时 need 本来就未赋值)外, 进入字段状态时 need 必须 >= 1。
+     * need 为 0 会让 8*(width-need) 溢出移位宽度(最多 32 位), 属于 UB。
+     * 正常路径不会到这里; 万一到了, 丢弃本帧重同步, 绝不能带病继续解析。 */
+    if (n->st != ST_CTRL && n->need == 0) {
+        n->st = ST_HEAD;
         return -1;
     }
-    n->cfg.rx_buf[n->pos++] = b;
 
     switch (n->st) {
     case ST_CTRL:
+        /* 控制字节全 0: 没有地址、指令、长度、校验、回显, 这种"帧"承载
+         * 零信息, 只可能是噪声。按帧外字节处理: 不计数、不上报、不应答。 */
+        if (b == 0) {
+            rx_reset(n);
+            return 0;
+        }
+        /* 严格模式: 无校验的候选帧一律不认。噪声里 0xAF 后面跟一个
+         * crc 位为 0 的控制字节就可能凑成一个"合法"短帧, 这是误启动
+         * 的主要来源; 要求 CRC 后误判概率降到 1/65536 每帧头。 */
+        if (n->cfg.require_crc && !(b & FCCF_CTRL_CRC))
+            return -1;
         n->ctrl = b;
         n->user_size = width_bytes((uint32_t)((b & FCCF_USER_MASK) >> FCCF_USER_POS));
         n->len_size = width_bytes((uint32_t)((b & FCCF_LEN_MASK) >> FCCF_LEN_POS));
@@ -218,8 +297,8 @@ static int rx_byte(fccf *n, uint8_t b)
             n->st = ST_DST;
             n->need = FCCF_ADDR_BYTES;
             n->value = 0;
-        } else {
-            go_src(n);
+        } else if (!go_src(n)) {
+            return -2; /* 整帧放不下接收缓冲 */
         }
         break;
 
@@ -227,7 +306,8 @@ static int rx_byte(fccf *n, uint8_t b)
         n->value |= (uint32_t)b << (8u * (FCCF_ADDR_BYTES - n->need));
         if (--n->need == 0) {
             n->frame.dst = n->value;
-            go_src(n);
+            if (!go_src(n))
+                return -2;
         }
         break;
 
@@ -235,7 +315,8 @@ static int rx_byte(fccf *n, uint8_t b)
         n->value |= (uint32_t)b << (8u * (FCCF_ADDR_BYTES - n->need));
         if (--n->need == 0) {
             n->frame.src = n->value;
-            go_user(n);
+            if (!go_user(n))
+                return -2;
         }
         break;
 
@@ -243,7 +324,8 @@ static int rx_byte(fccf *n, uint8_t b)
         n->value |= (uint32_t)b << (8u * (n->user_size - n->need));
         if (--n->need == 0) {
             n->frame.cmd = n->value;
-            go_len(n);
+            if (!go_len(n))
+                return -2;
         }
         break;
 
@@ -251,7 +333,8 @@ static int rx_byte(fccf *n, uint8_t b)
         n->value |= (uint32_t)b << (8u * (n->len_size - n->need));
         if (--n->need == 0) {
             n->data_len = n->value;
-            go_data(n);
+            if (!go_data(n))
+                return -2; /* 声明的长度超出接收缓冲 */
         }
         break;
 
@@ -264,10 +347,8 @@ static int rx_byte(fccf *n, uint8_t b)
         n->value |= (uint32_t)b << (8u * (2u - n->need));
         if (--n->need == 0) {
             uint16_t calc = ModBusCRC16(n->cfg.rx_buf, n->pos - 2u);
-            if (calc != (uint16_t)n->value) {
-                rx_reset(n);
+            if (calc != (uint16_t)n->value)
                 return -1;
-            }
             n->st = ST_DONE;
         }
         break;
@@ -277,6 +358,54 @@ static int rx_byte(fccf *n, uint8_t b)
     }
 
     return n->st == ST_DONE ? 1 : 0;
+}
+
+/* 坏帧重同步: 噪声可能把一帧切开, 坏帧的字节里往往藏着真正的帧头.
+ * 从当前帧头之后找下一个 0xAF 重放一遍, 救出嵌在里面的合法帧.
+ * 重放次数有上限, 对抗性数据也只是多花几次线性扫描.
+ * 源区间在写指针之后, 边读边写不会自我覆盖. */
+static int rx_resync(fccf *n)
+{
+    uint32_t end = n->pos;
+    uint32_t tries = 0;
+    int frames = 0;
+
+    while (tries < n->cfg.resync_tries && end >= 2u) {
+        uint32_t start = 0, k;
+        int r = 0;
+
+        tries++;
+        for (k = 1; k < end; k++) {
+            if (n->cfg.rx_buf[k] == FCCF_HEAD_FLAG) {
+                start = k;
+                break;
+            }
+        }
+        if (!start)
+            break;
+
+        rx_reset(n);
+        for (k = start; k < end; k++) {
+            r = rx_byte(n, n->cfg.rx_buf[k]);
+            if (r != 0)
+                break;
+        }
+        n->stat.resync++;
+
+        if (r == 1) { /* 夹在坏帧里的合法帧 */
+            handle_frame(n);
+            rx_reset(n);
+            n->stat.frames++;
+            frames++;
+            return frames;
+        }
+        if (r == 0)
+            return frames; /* 半帧: 留着等后续字节, 静默超时会兜底 */
+        end = n->pos;      /* 又坏一次, 用更短的前缀再试 */
+    }
+
+    rx_reset(n);
+    return frames;
 }
 
 /* ---------------- 接收处理绑定 ---------------- */
@@ -307,8 +436,11 @@ static void emit_error(fccf *n, uint8_t code)
     fccf_err_bind *b = find_err(n, code);
     if (!b)
         b = find_err(n, FCCF_ERR_ANY);
-    if (b && b->fn)
+    if (b && b->fn) {
+        n->in_cb = true;
         b->fn(n, code, b->user);
+        n->in_cb = false;
+    }
 }
 
 /* 指令分发: 有数据先找"指令+数据"表, 无数据先找"纯指令"表, 再互为退路 */
@@ -335,7 +467,9 @@ static void dispatch_cmd(fccf *n, const fccf_frame *f, fccf_response *resp)
         return;
     }
 
+    n->in_cb = true;
     b->fn(n, f, resp, b->user);
+    n->in_cb = false;
 }
 
 /* ---------------- 帧处理 ---------------- */
@@ -385,8 +519,11 @@ static void send_reply(fccf *n, const fccf_frame *req, const fccf_response *resp
     if (!total)
         return;
 
-    if (n->cfg.write)
+    if (n->cfg.write) {
+        n->in_cb = true; /* write 里重入本实例的 feed/poll 会被忽略 */
         n->cfg.write(n->cfg.ctx, n->cfg.tx_buf, total);
+        n->in_cb = false;
+    }
 
     /* 缓存应答, 供重发去重使用 */
     if (n->cfg.dup_buf && total <= n->cfg.dup_cap) {
@@ -409,8 +546,11 @@ static void handle_frame(fccf *n)
 
     if (is_reply_to_me(n, &f)) {
         n->pending = false;
-        if (n->on_reply)
+        if (n->on_reply) {
+            n->in_cb = true;
             n->on_reply(n, &f, n->reply_user);
+            n->in_cb = false;
+        }
         return;
     }
 
@@ -420,11 +560,14 @@ static void handle_frame(fccf *n)
     if (n->pending)
         return; /* 等待应答期间不产生应答帧(单工事务模型) */
 
-    /* 重发去重: 窗口内逐字节相同的请求 -> 重发上次应答, 不重复执行 */
+    /* 重发去重: 窗口内重复的请求 -> 原样重发上次应答, 不重复执行 */
     if (n->dup_valid && n->cfg.dup_buf && fp == n->dup_crc && n->dup_len &&
         (uint32_t)(n->tick_ms - n->dup_tick) < FCCF_DEDUP_MS) {
-        if (n->cfg.write)
+        if (n->cfg.write) {
+            n->in_cb = true;
             n->cfg.write(n->cfg.ctx, n->cfg.dup_buf, n->dup_len);
+            n->in_cb = false;
+        }
         return;
     }
 
@@ -437,8 +580,11 @@ static void handle_frame(fccf *n)
         if (!n->pending)
             send_reply(n, &f, &resp);
     } else {
-        if (n->on_data)
+        if (n->on_data) {
+            n->in_cb = true;
             n->on_data(n, &f, n->data_user);
+            n->in_cb = false;
+        }
         if (!n->pending)
             send_reply(n, &f, NULL);
     }
@@ -456,6 +602,8 @@ fccf_config fccf_config_default(void)
     c.echo = true;
     c.timeout_ms = FCCF_TIMEOUT_MS;
     c.retry_budget_ms = FCCF_RETRY_BUDGET_MS;
+    c.frame_idle_ms = FCCF_FRAME_IDLE_MS;
+    c.resync_tries = FCCF_RESYNC_TRIES;
     return c;
 }
 
@@ -463,8 +611,8 @@ fccf_status fccf_init(fccf *n, const fccf_config *cfg)
 {
     if (!n || !cfg)
         return FCCF_BAD_ARG;
-    if (!cfg->tx_buf || !cfg->tx_cap || !cfg->rx_buf || !cfg->rx_cap)
-        return FCCF_BAD_ARG;
+    if (!cfg->tx_buf || cfg->tx_cap < FCCF_TX_MIN || !cfg->rx_buf || cfg->rx_cap < FCCF_RX_MIN)
+        return FCCF_BAD_ARG; /* 缓冲太小: 连最短的帧都装不下, 拒绝初始化 */
     if (cfg->addr > FCCF_ADDR_MAX)
         return FCCF_BAD_ARG;
 
@@ -476,6 +624,12 @@ fccf_status fccf_init(fccf *n, const fccf_config *cfg)
         n->cfg.retry_budget_ms = FCCF_RETRY_BUDGET_MS;
     if (n->cfg.retry_budget_ms < n->cfg.timeout_ms)
         n->cfg.retry_budget_ms = n->cfg.timeout_ms;
+    if (!n->cfg.crc)             /* 本机不校验时严格模式无从谈起 */
+        n->cfg.require_crc = false;
+    if (!n->cfg.dup_buf || !n->cfg.dup_cap) { /* 半套配置当作"不去重" */
+        n->cfg.dup_buf = NULL;
+        n->cfg.dup_cap = 0;
+    }
     rx_reset(n);
     return FCCF_OK;
 }
@@ -598,19 +752,37 @@ fccf_status fccf_send_cmd_data(fccf *n, uint32_t dst, uint32_t cmd, const void *
 int fccf_feed(fccf *n, const uint8_t *data, uint32_t len)
 {
     int frames = 0;
+    bool reported = false;
     uint32_t i;
 
-    if (!n || !data)
+    if (!n || !data || !len)
         return 0;
+    if (n->in_cb) /* 回调里重入: 丢弃这批字节, 保护解析状态不被改写 */
+        return 0;
+
+    n->rx_dirty = true;
 
     for (i = 0; i < len; i++) {
         int r = rx_byte(n, data[i]);
+
         if (r == 1) {
             handle_frame(n);
             rx_reset(n);
+            n->stat.frames++;
             frames++;
         } else if (r < 0) {
-            emit_error(n, FCCF_ERR_FRAME);
+            if (r == -2)
+                n->stat.drop++;
+            else
+                n->stat.bad++;
+
+            frames += rx_resync(n); /* 坏帧里可能夹着真帧, 先试着救出来 */
+
+            /* 一段噪声只上报一次, 避免抖动的线路把上层回调刷爆 */
+            if (!reported) {
+                reported = true;
+                emit_error(n, FCCF_ERR_FRAME);
+            }
         }
     }
     return frames;
@@ -620,8 +792,25 @@ void fccf_poll(fccf *n, uint32_t now_ms)
 {
     if (!n)
         return;
+    if (n->in_cb) /* 回调里重入: 忽略这一拍 */
+        return;
 
     n->tick_ms = now_ms;
+
+    /* 静默计时: 以"最后一批字节之后的第一次 poll"为起点,
+     * 避免 feed 发生在 poll 之前时被误判成早已超时 */
+    if (n->rx_dirty) {
+        n->last_rx_ms = now_ms;
+        n->rx_dirty = false;
+    }
+
+    /* 半帧静默超时: 丢掉残帧, 免得和后面无关的数据粘成一帧 */
+    if (n->st != ST_HEAD && n->cfg.frame_idle_ms &&
+        (uint32_t)(now_ms - n->last_rx_ms) >= n->cfg.frame_idle_ms) {
+        rx_reset(n);
+        n->stat.drop++;
+    }
+
     if (!n->pending)
         return;
 
@@ -641,8 +830,11 @@ void fccf_poll(fccf *n, uint32_t now_ms)
         return;
     }
 
-    if (n->cfg.write)
+    if (n->cfg.write) {
+        n->in_cb = true;
         n->cfg.write(n->cfg.ctx, n->cfg.tx_buf, n->tx_len); /* 原样重发 */
+        n->in_cb = false;
+    }
     n->retry++;
     n->timer_ms = now_ms;
 }
@@ -656,4 +848,13 @@ void fccf_abort(fccf *n)
 {
     if (n)
         n->pending = false;
+}
+
+void fccf_stats_get(const fccf *n, fccf_stats *out)
+{
+    if (!out)
+        return;
+    memset(out, 0, sizeof(*out));
+    if (n)
+        *out = n->stat;
 }

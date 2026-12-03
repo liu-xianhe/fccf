@@ -4,7 +4,7 @@ FCCF v0.4 的 Rust 实现，单文件 crate、无外部依赖，需要 `std`（�
 
 | 文件 | 作用 |
 | --- | --- |
-| `src/lib.rs` | 协议常量、`Config`、`Node`、`crc16`，以及 18 条测试 + doctest |
+| `src/lib.rs` | 协议常量、`Config`、`Node`、`crc16`，以及 29 条测试 + doctest |
 | `Cargo.toml` | crate 定义（`name = "fccf"`, `edition = "2021"`） |
 
 作为依赖引入：
@@ -90,8 +90,8 @@ fn main() -> Result<(), Error> {
 
 ## 配置：`Config<'a>`
 
-`Config::new(tx_buf, rx_buf)` 给出默认值（`crc = true`、`echo = true`、10 ms / 50 ms），
-之后按需改字段：
+`Config::new(tx_buf, rx_buf)` 给出默认值（`crc = true`、`echo = true`、10 ms / 50 ms / 100 ms、
+`require_crc = false`、`resync_tries = 4`），之后按需改字段：
 
 | 字段 | 类型 | 默认 | 说明 |
 | --- | --- | --- | --- |
@@ -99,10 +99,13 @@ fn main() -> Result<(), Error> {
 | `dst` | `u32` | `0` | 默认对端；`send_*` 传 0 则用它 |
 | `crc` | `bool` | `true` | 帧尾是否带 CRC16 |
 | `echo` | `bool` | `true` | 请求是否要求指令回显 |
+| `require_crc` | `bool` | `false` | 只接受带 CRC 的帧；`crc = false` 时强制关闭 |
 | `timeout_ms` | `u32` | `10` | 单轮超时；0 取默认 |
 | `retry_budget_ms` | `u32` | `50` | 事务预算；0 取默认，小于 `timeout_ms` 会被抬高 |
-| `tx_buf` | `&'a mut [u8]` | — | 必填；≥ 最长帧，同时用作重发副本 |
-| `rx_buf` | `&'a mut [u8]` | — | 必填；≥ 最长帧且至少 2 字节 |
+| `frame_idle_ms` | `u32` | `100` | 半帧静默超时；0 = 关闭 |
+| `resync_tries` | `u32` | `4` | 坏帧内最多重同步几次；0 = 关闭救帧 |
+| `tx_buf` | `&'a mut [u8]` | — | 必填；≥ 最长帧且 ≥ `TX_MIN`(6)，同时用作重发副本 |
+| `rx_buf` | `&'a mut [u8]` | — | 必填；≥ 最长帧且 ≥ `RX_MIN`(4) |
 | `dup_buf` | `Option<&'a mut [u8]>` | `None` | 给了才启用重发去重 |
 | `write` | `Option<Box<dyn FnMut(&[u8]) + 'a>>` | `None` | 必填；写物理层 |
 
@@ -121,7 +124,7 @@ fn main() -> Result<(), Error> {
 pub fn new(cfg: Config<'a>) -> Result<Self>
 ```
 
-校验：`tx_buf` 为空或 `rx_buf.len() < 2` → `Err(BadArg)`；`addr > ADDR_MAX` → `Err(BadArg)`；
+校验：`tx_buf.len() < TX_MIN` 或 `rx_buf.len() < RX_MIN` → `Err(BadArg)`；`addr > ADDR_MAX` → `Err(BadArg)`；
 `write` 为 `None` → `Err(NoWrite)`。
 
 ### 接收处理绑定
@@ -180,10 +183,70 @@ pub fn feed(&mut self, bytes: &[u8]) -> u32;  // 返回完成的帧数
 pub fn poll(&mut self, now_ms: u32);          // 建议 1 ms 一次
 pub fn busy(&self) -> bool;
 pub fn abort(&mut self);
+pub fn stats(&self) -> Stats;                 // 抗干扰统计快照
 ```
 
 `poll` 用单调递增的毫秒计数。默认参数下 `t=0` 首发、`t=10/20/30/40` 各重发一次、
 `t=50` 判超时并触发 `bind_error(err::TIMEOUT, …)` 的闭包。
+
+抗干扰行为：
+
+- 长度域一解出来就和 `rx_buf.len()` 比对，装不下立刻判坏帧。
+- 坏帧先重同步（从帧头之后找下一个 `0xAF` 重放），救出夹在里面的真帧。
+- 一次 `feed` 内最多上报一次 `err::FRAME`。
+- 闭包拿不到 `&mut Node`，天然不会重入 `feed` / `poll`。
+- 空控制字 `AF 00` 静默丢弃：不触发闭包、不应答、不报错、不计数。
+- 数据域里的 `0xAF` 只当数据；只有所在帧已判坏时才会被当候选帧头重放。
+- `poll` 丢弃断流超过 `frame_idle_ms` 的残帧，计入 `drop`。
+
+```rust
+let st = node.stats();
+// st.frames 收齐的帧; st.bad 结构/CRC 错; st.drop 超长或半帧超时; st.resync 重同步次数
+```
+
+### 帧长预判：`fccf::frame_len`
+
+```rust
+pub fn frame_len(bytes: &[u8]) -> Option<usize>
+```
+
+按「已经收到了 `bytes` 这一段前缀」推算整帧一共该有多少字节（含帧头与 CRC）；
+信息不足（长度域都没收全）、帧头不对、或字段非法时返回 `None`。
+
+纯函数，不读也不改 `Node` 的解析状态，可用于串口中断 / DMA 回调判断"这帧收完没有"：
+
+```rust
+/// 每收到一个字节调一次；返回 Some(整帧长度) 表示这一帧收满了。
+/// 中断里只做搬字节和长度判断，解析留给主循环。
+fn push_byte(buf: &mut [u8], len: &mut usize, b: u8) -> Option<usize> {
+    if *len >= buf.len() {
+        *len = 0; // 缓冲满仍无完整帧：丢弃重来
+    }
+    buf[*len] = b;
+    *len += 1;
+
+    let total = frame_len(&buf[..*len])?; // None: 还没收全（或头部非法）
+    if *len == total {
+        *len = 0;
+        return Some(total);
+    }
+    None
+}
+
+// 主循环里：
+if let Some(n) = pending_len.take() {
+    node.feed(&buf[..n]);
+}
+```
+
+- 长度域收全后，即使数据还没到也能给出目标长度，可提前拒绝超长帧。
+- **`None` 同时表示"还没收全"和"非法"**，别拿它判断坏帧——坏帧由 `feed` 通过 `bind_error` 上报 `err::FRAME`。
+- 不做 CRC 校验，也不判断是否发给本机。
+
+```rust
+assert_eq!(frame_len(&[0xAF, 0x05, 0x01, 0xFF]), Some(259)); // 2+1指令+1长度+255数据
+assert_eq!(frame_len(&[0xAF, 0x41]), None);                  // 声明了长度域但还没收到
+```
 
 ---
 
@@ -244,8 +307,10 @@ cd rust
 cargo test
 ```
 
-18 个单元测试 + 1 个 doctest，覆盖编解码、按指令绑定、闭包上下文、错误按码绑定、
-地址过滤、应答配对、超时重发、去重窗口。用例清单见 [../docs/TESTING.md](../docs/TESTING.md)。
+34 个单元测试 + 1 个 doctest，覆盖编解码、按指令绑定、闭包上下文、错误按码绑定、
+地址过滤、应答配对、超时重发、去重窗口，以及抗干扰用例：严格模式、坏帧重同步、
+超长声明不吞真帧、4 KB 噪声不误启动、半帧静默丢弃、一段噪声只报一次错、缓冲下限校验。
+用例清单见 [../docs/TESTING.md](../docs/TESTING.md)。
 
 ---
 
@@ -264,3 +329,5 @@ cargo test
 7. **单工事务**：同一时刻只允许一个在途请求，第二次发送返回 `Err(Busy)`。
 8. **缓冲生命周期**：`Config` 借用 `tx_buf` / `rx_buf`，`Node<'a>` 不能比它们活得更久。
 9. 串口波特率建议 ≥ 115200；9600 下单帧传输时间已超过 10 ms 单轮超时。
+10. 总线上有别的数据时打开 `require_crc`，并确认 `frame_idle_ms` 大于最长帧的传输时间。
+    `resync_tries = 0` 可关掉救帧，坏帧只报一次 `err::FRAME` 就丢弃。

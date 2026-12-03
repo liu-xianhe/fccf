@@ -67,4 +67,20 @@
 #define FCCF_RETRY_MAX       (FCCF_RETRY_BUDGET_MS / FCCF_TIMEOUT_MS - 1u) /* = 4 次重发 */
 #define FCCF_DEDUP_MS        (FCCF_RETRY_BUDGET_MS + FCCF_TIMEOUT_MS)     /* = 60 ms */
 
+/* ---------------- 抗干扰参数 (无关数据/噪声防护) ----------------
+ * 串口上可能挂着别的设备、上电毛刺、拔插抖动。以下参数保证这些字节
+ * 既不会"误开一帧", 也不会把真帧吞掉或撑爆缓冲:
+ *
+ *   FCCF_FRAME_IDLE_MS  半帧静默超时: 收到一半就断流超过该时间即丢弃残帧,
+ *                       防止它和后面无关的数据粘成一帧。0 = 关闭。
+ *                       低波特率(9600)要把一帧的传输时间算进来, 见 README。
+ *   FCCF_RESYNC_TRIES   一个坏帧内部最多重同步几次(防止对抗性数据造成平方开销)
+ *   FCCF_RX_MIN         接收缓冲最小字节数(必须能装下最短合法帧)
+ *   FCCF_TX_MIN         发送缓冲最小字节数(必须能装下最短应答帧)
+ */
+#define FCCF_FRAME_IDLE_MS 100u
+#define FCCF_RESYNC_TRIES  4u
+#define FCCF_RX_MIN        4u
+#define FCCF_TX_MIN        6u
+
 #endif /* FCCF_DEF_H */

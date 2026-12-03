@@ -42,6 +42,12 @@ pub const TIMEOUT_MS: u32 = 10;
 pub const RETRY_BUDGET_MS: u32 = 50;
 pub const DEDUP_MS: u32 = RETRY_BUDGET_MS + TIMEOUT_MS;
 
+/// 抗干扰参数：半帧静默超时 / 单个坏帧内的重同步次数上限 / 缓冲最小值
+pub const FRAME_IDLE_MS: u32 = 100;
+pub const RESYNC_TRIES: u32 = 4;
+pub const RX_MIN: usize = 4;
+pub const TX_MIN: usize = 6;
+
 pub const ADDR_NONE: u32 = 0x000000;
 pub const ADDR_MAX: u32 = 0xFFFFFE;
 pub const ADDR_RESERVED: u32 = 0xFFFFFF;
@@ -106,6 +112,15 @@ impl<'a> Default for Response<'a> {
     }
 }
 
+/// 抗干扰统计：只增不减。`bad`/`drop` 长时间不涨说明线路干净。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Stats {
+    pub frames: u32, // 成功收齐的帧
+    pub bad: u32,    // 结构或 CRC 错误被丢弃的候选帧
+    pub drop: u32,   // 超长(声明长度超出接收缓冲) / 半帧静默超时
+    pub resync: u32, // 坏帧内部重新找到帧头的次数
+}
+
 /// 指令处理闭包：填 `resp` 即可，库负责组应答帧
 pub type CmdFn<'a> = Box<dyn FnMut(&Frame<'_>, &mut Response<'_>) + 'a>;
 /// 裸数据帧处理（无指令），应答固定为 "OK"
@@ -125,8 +140,16 @@ pub struct Config<'a> {
     pub dst: u32,
     pub crc: bool,
     pub echo: bool,
+    /// 严格模式：只接受控制字节带 CRC 的帧（需 `crc = true`）。
+    /// 噪声里 0xAF 后跟一个 crc 位为 0 的控制字节就可能凑成"合法"短帧，
+    /// 这是误启动的主要来源；打开后误判概率降到 1/65536 每帧头。
+    pub require_crc: bool,
     pub timeout_ms: u32,
     pub retry_budget_ms: u32,
+    /// 半帧静默超时，0 = 关闭
+    pub frame_idle_ms: u32,
+    /// 坏帧内最多重同步几次（从坏帧字节里找 0xAF 救出真帧），0 = 关闭救帧
+    pub resync_tries: u32,
     pub tx_buf: &'a mut [u8],
     pub rx_buf: &'a mut [u8],
     pub dup_buf: Option<&'a mut [u8]>,
@@ -141,8 +164,11 @@ impl<'a> Config<'a> {
             dst: ADDR_NONE,
             crc: true,
             echo: true,
+            require_crc: false,
             timeout_ms: TIMEOUT_MS,
             retry_budget_ms: RETRY_BUDGET_MS,
+            frame_idle_ms: FRAME_IDLE_MS,
+            resync_tries: RESYNC_TRIES,
             tx_buf,
             rx_buf,
             dup_buf: None,
@@ -169,6 +195,7 @@ enum Step {
     More,
     Frame,
     Fail,
+    Over,
 }
 
 /// CRC16-Modbus。返回值高字节即线上首字节（与 C 版 ModBusCRC16 一致），
@@ -192,6 +219,51 @@ fn put_le(buf: &mut [u8], v: u32, nbytes: usize) {
     for i in 0..nbytes {
         buf[i] = (v >> (8 * i)) as u8;
     }
+}
+
+/// 已收到 `bytes` 这个前缀时，整帧一共该有多少字节（含帧头与 CRC）。
+/// 信息还不够（长度域都没收全）、帧头不对、或字段非法时返回 `None`。
+///
+/// 纯函数，不读也不改 `Node` 的解析状态——USART 中断靠它判断"这帧收完了"。
+/// 规则与 encode/decode 完全一致：多字节字段小端，ctrl 的宽度编码决定字段大小。
+/// 注意：不做 CRC 校验，也不判断是否发给本机。
+pub fn frame_len(bytes: &[u8]) -> Option<usize> {
+    if bytes.len() < 2 || bytes[0] != HEAD_FLAG {
+        return None;
+    }
+    let cb = bytes[1];
+    let us = width_bytes(((cb & (3 << USER_POS)) >> USER_POS) as u32) as usize;
+    let ls = width_bytes(((cb & (3 << LEN_POS)) >> LEN_POS) as u32) as usize;
+
+    let mut need = 2usize;
+    if cb & CTRL_ADDR_EN != 0 {
+        need += ADDR_BYTES;
+    }
+    if cb & CTRL_M_S != 0 {
+        need += ADDR_BYTES;
+    }
+    need += us; // 指令字段
+
+    if bytes.len() < need + ls {
+        return None; // 长度域还没收全，算不出来
+    }
+
+    let mut ulen = 0usize;
+    for i in 0..ls {
+        ulen |= (bytes[need + i] as usize) << (8 * i);
+    }
+
+    // 长度域最大 4 字节：32 位平台上累加可能溢出 -> 视为非法
+    need = need.checked_add(ls)?.checked_add(ulen)?;
+
+    if cb & CTRL_CRC != 0 {
+        need += 2;
+    }
+    // 与 C 版 int 返回值对齐：超过 int32 可表达的帧视为非法
+    if need > 0x7FFF_FFFF {
+        return None;
+    }
+    Some(need)
 }
 
 fn width_code(v: u32) -> u32 {
@@ -328,6 +400,10 @@ pub struct Node<'a> {
     dup_tick: u32,
     dup_len: usize,
 
+    rx_dirty: bool,
+    last_rx_ms: u32,
+    stat: Stats,
+
     // 接收处理绑定
     cmds: Vec<CmdBind<'a>>,
     cmd_datas: Vec<CmdBind<'a>>,
@@ -338,7 +414,8 @@ pub struct Node<'a> {
 
 impl<'a> Node<'a> {
     pub fn new(mut cfg: Config<'a>) -> Result<Self> {
-        if cfg.tx_buf.is_empty() || cfg.rx_buf.len() < 2 {
+        // 缓冲连最短的帧都装不下就不让构造，免得后面出半初始化的实例
+        if cfg.tx_buf.len() < TX_MIN || cfg.rx_buf.len() < RX_MIN {
             return Err(Error::BadArg);
         }
         if cfg.addr > ADDR_MAX {
@@ -355,6 +432,9 @@ impl<'a> Node<'a> {
         }
         if cfg.retry_budget_ms < cfg.timeout_ms {
             cfg.retry_budget_ms = cfg.timeout_ms;
+        }
+        if !cfg.crc {
+            cfg.require_crc = false; // 本机不校验时严格模式无从谈起
         }
         let write = cfg.write.take();
         Ok(Self {
@@ -387,6 +467,9 @@ impl<'a> Node<'a> {
             dup_crc: 0,
             dup_tick: 0,
             dup_len: 0,
+            rx_dirty: false,
+            last_rx_ms: 0,
+            stat: Stats::default(),
             cmds: Vec::new(),
             cmd_datas: Vec::new(),
             data_fn: None,
@@ -563,7 +646,16 @@ impl<'a> Node<'a> {
         }
     }
 
-    fn go_data(&mut self) {
+    fn go_data(&mut self) -> bool {
+        let tail = usize::from(self.ctrl & CTRL_CRC != 0) * 2;
+        let room = self.cfg.rx_buf.len().saturating_sub(self.pos);
+        if room < tail || self.data_len as usize > room - tail {
+            // 装不下：这一帧作废。need 此时已是 0，状态若留在 Len/User，
+            // 下一字节会做 8*(width-0)=32 位移（debug 直接 panic）。
+            // 退回 Head 但保留 pos，让 rx_resync 仍能扫描已收字节。
+            self.st = State::Head;
+            return false;
+        }
         if self.data_len > 0 {
             self.data_start = self.pos;
             self.st = State::Data;
@@ -571,39 +663,40 @@ impl<'a> Node<'a> {
         } else {
             self.go_crc();
         }
+        true
     }
 
-    fn go_len(&mut self) {
+    fn go_len(&mut self) -> bool {
         if self.len_size > 0 {
             self.st = State::Len;
             self.need = self.len_size;
             self.value = 0;
-        } else {
-            self.data_len = 0;
-            self.go_data();
+            return true;
         }
+        self.data_len = 0;
+        self.go_data()
     }
 
-    fn go_user(&mut self) {
+    fn go_user(&mut self) -> bool {
         if self.user_size > 0 {
             self.st = State::User;
             self.need = self.user_size;
             self.value = 0;
-        } else {
-            self.cmd = 0;
-            self.go_len();
+            return true;
         }
+        self.cmd = 0;
+        self.go_len() // data_len 为 0，但仍可能放不下帧尾 CRC
     }
 
-    fn go_src(&mut self) {
+    fn go_src(&mut self) -> bool {
         if self.ctrl & CTRL_M_S != 0 {
             self.st = State::Src;
             self.need = ADDR_BYTES as u32;
             self.value = 0;
-        } else {
-            self.src = 0;
-            self.go_user();
+            return true;
         }
+        self.src = 0;
+        self.go_user()
     }
 
     fn rx_byte(&mut self, b: u8) -> Step {
@@ -619,14 +712,29 @@ impl<'a> Node<'a> {
         }
 
         if self.pos >= self.cfg.rx_buf.len() {
-            self.rx_reset();
-            return Step::Fail;
+            return Step::Over;
         }
         self.cfg.rx_buf[self.pos] = b;
         self.pos += 1;
 
+        // 自检：除 Ctrl（此时 need 未赋值）外，进入字段状态时 need 必须 >= 1，
+        // 否则 8*(width-need) 会超出移位宽度。正常不可达；到了就丢弃重同步。
+        if self.st != State::Ctrl && self.need == 0 {
+            self.st = State::Head;
+            return Step::Fail;
+        }
+
         match self.st {
             State::Ctrl => {
+                // 空控制字：地址/指令/长度/校验/回显全关，承载零信息，按噪声丢弃
+                if b == 0 {
+                    self.rx_reset();
+                    return Step::More;
+                }
+                // 严格模式：无校验的候选帧一律不认
+                if self.cfg.require_crc && b & CTRL_CRC == 0 {
+                    return Step::Fail;
+                }
                 self.ctrl = b;
                 self.user_size = width_bytes(((b & (3 << USER_POS)) >> USER_POS) as u32);
                 self.len_size = width_bytes(((b & (3 << LEN_POS)) >> LEN_POS) as u32);
@@ -639,8 +747,8 @@ impl<'a> Node<'a> {
                     self.st = State::Dst;
                     self.need = ADDR_BYTES as u32;
                     self.value = 0;
-                } else {
-                    self.go_src();
+                } else if !self.go_src() {
+                    return Step::Over; // 整帧放不下接收缓冲
                 }
             }
             State::Dst => {
@@ -648,7 +756,9 @@ impl<'a> Node<'a> {
                 self.need -= 1;
                 if self.need == 0 {
                     self.dst = self.value;
-                    self.go_src();
+                    if !self.go_src() {
+                        return Step::Over;
+                    }
                 }
             }
             State::Src => {
@@ -656,7 +766,9 @@ impl<'a> Node<'a> {
                 self.need -= 1;
                 if self.need == 0 {
                     self.src = self.value;
-                    self.go_user();
+                    if !self.go_user() {
+                        return Step::Over;
+                    }
                 }
             }
             State::User => {
@@ -664,7 +776,9 @@ impl<'a> Node<'a> {
                 self.need -= 1;
                 if self.need == 0 {
                     self.cmd = self.value;
-                    self.go_len();
+                    if !self.go_len() {
+                        return Step::Over;
+                    }
                 }
             }
             State::Len => {
@@ -672,7 +786,9 @@ impl<'a> Node<'a> {
                 self.need -= 1;
                 if self.need == 0 {
                     self.data_len = self.value;
-                    self.go_data();
+                    if !self.go_data() {
+                        return Step::Over; // 声明的长度超出接收缓冲
+                    }
                 }
             }
             State::Data => {
@@ -687,7 +803,6 @@ impl<'a> Node<'a> {
                 if self.need == 0 {
                     let end = self.pos - 2;
                     if crc16(&self.cfg.rx_buf[..end]) != self.value as u16 {
-                        self.rx_reset();
                         return Step::Fail;
                     }
                     self.st = State::Done;
@@ -701,6 +816,54 @@ impl<'a> Node<'a> {
         } else {
             Step::More
         }
+    }
+
+    /// 坏帧重同步：噪声可能把一帧切开，坏帧的字节里往往藏着真正的帧头。
+    /// 从当前帧头之后找下一个 0xAF 重放一遍，救出嵌在里面的合法帧。
+    /// 重放次数有上限；源区间在写指针之后，边读边写不会自我覆盖。
+    fn rx_resync(&mut self) -> u32 {
+        let mut end = self.pos;
+        let mut tries = 0u32;
+
+        while tries < self.cfg.resync_tries && end >= 2 {
+            tries += 1;
+            let mut start = 0usize;
+            for k in 1..end {
+                if self.cfg.rx_buf[k] == HEAD_FLAG {
+                    start = k;
+                    break;
+                }
+            }
+            if start == 0 {
+                break;
+            }
+
+            self.rx_reset();
+            let mut r = Step::More;
+            for k in start..end {
+                let b = self.cfg.rx_buf[k];
+                r = self.rx_byte(b);
+                if r != Step::More {
+                    break;
+                }
+            }
+            self.stat.resync += 1;
+
+            match r {
+                Step::Frame => {
+                    // 夹在坏帧里的合法帧
+                    self.handle_frame();
+                    self.rx_reset();
+                    self.stat.frames += 1;
+                    return 1;
+                }
+                Step::More => return 0, // 半帧：留着等后续字节，静默超时兜底
+                _ => end = self.pos,    // 又坏一次，用更短的前缀再试
+            }
+        }
+
+        self.rx_reset();
+        0
     }
 
     fn is_reply_to_me(&self) -> bool {
@@ -885,34 +1048,80 @@ impl<'a> Node<'a> {
 
     /// 喂入一个字节，返回是否收齐一帧
     pub fn feed_byte(&mut self, b: u8) -> bool {
+        self.rx_dirty = true;
         match self.rx_byte(b) {
             Step::Frame => {
                 self.handle_frame();
                 self.rx_reset();
+                self.stat.frames += 1;
                 true
             }
-            Step::Fail => {
-                self.emit_error(err::FRAME);
-                false
-            }
             Step::More => false,
+            s => {
+                if s == Step::Over {
+                    self.stat.drop += 1;
+                } else {
+                    self.stat.bad += 1;
+                }
+                let rescued = self.rx_resync();
+                self.emit_error(err::FRAME);
+                rescued > 0
+            }
         }
     }
 
     /// 喂入一段字节，返回完成的帧数
     pub fn feed(&mut self, bytes: &[u8]) -> u32 {
-        let mut frames = 0;
+        let mut frames = 0u32;
+        let mut reported = false;
+        if !bytes.is_empty() {
+            self.rx_dirty = true;
+        }
+
         for &b in bytes {
-            if self.feed_byte(b) {
-                frames += 1;
+            match self.rx_byte(b) {
+                Step::Frame => {
+                    self.handle_frame();
+                    self.rx_reset();
+                    self.stat.frames += 1;
+                    frames += 1;
+                }
+                Step::More => {}
+                s => {
+                    if s == Step::Over {
+                        self.stat.drop += 1;
+                    } else {
+                        self.stat.bad += 1;
+                    }
+                    frames += self.rx_resync();
+                    // 一段噪声只上报一次，避免抖动的线路把上层回调刷爆
+                    if !reported {
+                        reported = true;
+                        self.emit_error(err::FRAME);
+                    }
+                }
             }
         }
         frames
     }
 
-    /// 周期驱动（建议 1 ms）：超时重发 / 超时上报
+    /// 周期驱动（建议 1 ms）：超时重发 / 超时上报 / 半帧静默丢弃
     pub fn poll(&mut self, now_ms: u32) {
         self.tick_ms = now_ms;
+
+        // 静默计时：以"最后一批字节之后的第一次 poll"为起点
+        if self.rx_dirty {
+            self.last_rx_ms = now_ms;
+            self.rx_dirty = false;
+        }
+        if self.st != State::Head
+            && self.cfg.frame_idle_ms != 0
+            && now_ms.wrapping_sub(self.last_rx_ms) >= self.cfg.frame_idle_ms
+        {
+            self.rx_reset();
+            self.stat.drop += 1;
+        }
+
         if !self.pending {
             return;
         }
@@ -934,6 +1143,11 @@ impl<'a> Node<'a> {
         self.emit_tx(len);
         self.retry += 1;
         self.timer_ms = now_ms;
+    }
+
+    /// 抗干扰统计快照
+    pub fn stats(&self) -> Stats {
+        self.stat
     }
 }
 
@@ -1280,6 +1494,375 @@ mod tests {
         let cap = Cap::new();
         let (mut tx, mut rx, mut dup) = ([0u8; 64], [0u8; 64], [0u8; 64]);
         let mut n = node(0, false, true, false, &mut tx, &mut rx, &mut dup, &cap);
-        assert_eq!(n.feed(&[0xAF, 0x00, 0xAF, 0x00]), 2);
+        assert_eq!(n.feed(&[0xAF, 0x24, 0x05, 0xAF, 0x24, 0x05]), 2);
+    }
+
+    #[test]
+    fn frame_len_vectors() {
+        // 与 C / Zig 版同一组向量
+        assert_eq!(frame_len(&[0xAF, 0x24, 0x05]), Some(3));
+        assert_eq!(frame_len(&[0xAF, 0x25, 0x05, 0x01, 0x00]), Some(5));
+        assert_eq!(
+            frame_len(&[0xAF, 0x65, 0x05, 0x01, 0x00, 0x45, 0xFF]),
+            Some(7)
+        );
+        assert_eq!(
+            frame_len(&[0xAF, 0xB4, 0xA5, 0x00, 0x00, 0x01, 0x00, 0x00, 0x05]),
+            Some(9)
+        );
+        assert_eq!(
+            frame_len(&[0xAF, 0x01, 0x04, 0x01, 0x02, 0x03, 0x04]),
+            Some(7)
+        );
+    }
+
+    #[test]
+    fn frame_len_rejects_incomplete_or_bad() {
+        assert_eq!(frame_len(&[]), None);
+        assert_eq!(frame_len(&[0xAF]), None);
+        assert_eq!(frame_len(&[0xAE, 0x24, 0x05]), None);
+        assert_eq!(frame_len(&[0xAF, 0x44]), None); // 声明指令域但没收全
+        assert_eq!(frame_len(&[0xAF, 0x41]), None); // 声明长度域但没收全
+                                                    // 4 字节长度域全 FF -> 累加溢出, 视为非法
+        assert_eq!(frame_len(&[0xAF, 0x07, 0x01, 0xFF, 0xFF, 0xFF, 0xFF]), None);
+    }
+
+    #[test]
+    fn frame_len_before_data_arrives() {
+        // 1 字节指令 + 1 字节长度=255: 数据一个都没到, 目标长度已确定
+        assert_eq!(frame_len(&[0xAF, 0x05, 0x01, 0xFF]), Some(259));
+    }
+
+    #[test]
+    fn frame_len_matches_encoder() {
+        let cap = Cap::new();
+        let (mut tx, mut rx, mut dup) = ([0u8; 64], [0u8; 64], [0u8; 64]);
+        let mut n = node(
+            0x0000A5, true, true, false, &mut tx, &mut rx, &mut dup, &cap,
+        );
+        n.send_cmd(0x000001, 5).unwrap();
+        let sent = cap.bytes();
+        // 每个前缀: 要么 None, 要么等于完整帧长
+        for k in 0..sent.len() {
+            if let Some(len) = frame_len(&sent[..k]) {
+                assert_eq!(len, sent.len(), "prefix {k}");
+            }
+        }
+        assert_eq!(frame_len(&sent), Some(sent.len()));
+    }
+
+    // ---- 抗干扰 / 健壮性：无关数据既不能误开帧，也不能吞掉真帧 ----
+
+    /// 严格模式节点：只接受带 CRC 的帧
+    fn node_strict<'a>(tx: &'a mut [u8], rx: &'a mut [u8], cap: &Cap) -> Node<'a> {
+        let mut cfg = Config::new(tx, rx);
+        cfg.crc = true;
+        cfg.echo = true;
+        cfg.require_crc = true;
+        let b = cap.buf.clone();
+        let c = cap.cnt.clone();
+        cfg.write = Some(Box::new(move |bytes: &[u8]| {
+            b.borrow_mut().extend_from_slice(bytes);
+            c.set(c.get() + 1);
+        }));
+        Node::new(cfg).unwrap()
+    }
+
+    #[test]
+    fn strict_mode_rejects_frames_without_crc() {
+        let cap = Cap::new();
+        let (mut tx, mut rx) = ([0u8; 64], [0u8; 64]);
+        let mut n = node_strict(&mut tx, &mut rx, &cap);
+        let cnt = Rc::new(Cell::new(0u32));
+        let c = cnt.clone();
+        n.bind_cmd(5, move |_req, resp| {
+            c.set(c.get() + 1);
+            resp.code = err::NONE;
+        })
+        .unwrap();
+
+        assert_eq!(n.feed(&[0xAF, 0x24, 0x05]), 0); // 无 CRC -> 拒
+        assert_eq!(cnt.get(), 0);
+        assert_eq!(cap.count(), 0);
+        assert_eq!(n.feed(&[0xAF, 0x65, 0x05, 0x01, 0x00, 0x45, 0xFF]), 1);
+        assert_eq!(cnt.get(), 1);
+    }
+
+    #[test]
+    fn resync_rescues_frame_inside_bad_frame() {
+        let cap = Cap::new();
+        let (mut tx, mut rx, mut dup) = ([0u8; 64], [0u8; 64], [0u8; 64]);
+        let mut n = node(0, true, true, false, &mut tx, &mut rx, &mut dup, &cap);
+        let cnt = Rc::new(Cell::new(0u32));
+        let c = cnt.clone();
+        n.bind_cmd(5, move |_req, resp| {
+            c.set(c.get() + 1);
+            resp.code = err::NONE;
+        })
+        .unwrap();
+
+        // 外层假帧 + 内嵌真帧 AF 24 05 + 坏 CRC
+        let inp = [
+            0xAF, 0x65, 0x05, 0x05, 0xAF, 0x24, 0x05, 0xAA, 0xBB, 0x00, 0x00,
+        ];
+        assert_eq!(n.feed(&inp), 1);
+        assert_eq!(cnt.get(), 1);
+        assert_eq!(cap.bytes(), vec![0xAF, 0x65, 0x05, 0x01, 0x00, 0x45, 0xFF]);
+    }
+
+    #[test]
+    fn oversized_length_does_not_swallow_next_frame() {
+        let cap = Cap::new();
+        let (mut tx, mut rx, mut dup) = ([0u8; 64], [0u8; 64], [0u8; 64]);
+        let mut n = node(0, true, true, false, &mut tx, &mut rx, &mut dup, &cap);
+        let cnt = Rc::new(Cell::new(0u32));
+        let c = cnt.clone();
+        n.bind_cmd(5, move |_req, resp| {
+            c.set(c.get() + 1);
+            resp.code = err::NONE;
+        })
+        .unwrap();
+
+        // ctrl=0x05 声明 255 字节数据(缓冲只有 64)，紧跟一个真帧
+        assert_eq!(n.feed(&[0xAF, 0x05, 0x05, 0xFF, 0xAF, 0x24, 0x05]), 1);
+        assert_eq!(cnt.get(), 1);
+        assert_eq!(n.stats().drop, 1);
+    }
+
+    #[test]
+    fn noise_4kb_no_false_start() {
+        let cap = Cap::new();
+        let (mut tx, mut rx) = ([0u8; 64], [0u8; 64]);
+        let mut n = node_strict(&mut tx, &mut rx, &cap);
+        let cnt = Rc::new(Cell::new(0u32));
+        let c = cnt.clone();
+        n.bind_cmd(5, move |_req, resp| {
+            c.set(c.get() + 1);
+            resp.code = err::NONE;
+        })
+        .unwrap();
+
+        let mut seed: u32 = 0x1234_5678;
+        let mut got = 0u32;
+        for k in 0..128u32 {
+            let mut chunk = [0u8; 32];
+            for p in chunk.iter_mut() {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                *p = (seed >> 16) as u8;
+            }
+            got += n.feed(&chunk);
+            n.poll(k);
+        }
+        assert_eq!(got, 0);
+        assert_eq!(cnt.get(), 0);
+        assert_eq!(cap.count(), 0);
+
+        // 噪声之后状态仍然干净
+        assert_eq!(n.feed(&[0xAF, 0x65, 0x05, 0x01, 0x00, 0x45, 0xFF]), 1);
+        assert_eq!(cnt.get(), 1);
+    }
+
+    #[test]
+    fn half_frame_dropped_after_idle() {
+        let cap = Cap::new();
+        let (mut tx, mut rx, mut dup) = ([0u8; 64], [0u8; 64], [0u8; 64]);
+        let mut n = node(0, false, true, false, &mut tx, &mut rx, &mut dup, &cap);
+        let len = Rc::new(Cell::new(99usize));
+        let l = len.clone();
+        n.bind_cmd(5, move |req, resp| {
+            l.set(req.data.len());
+            resp.code = err::NONE;
+        })
+        .unwrap();
+
+        n.feed(&[0xAF, 0x25, 0x05, 0x01]); // 还差 1 字节数据
+        n.poll(0);
+        n.poll(50);
+        assert_eq!(len.get(), 99);
+        n.poll(101); // 静默超过 FRAME_IDLE_MS
+        assert_eq!(n.stats().drop, 1);
+
+        assert_eq!(n.feed(&[0xAF, 0x24, 0x05]), 1);
+        assert_eq!(len.get(), 0); // 没有被残帧污染成"带 1 字节数据"
+    }
+
+    #[test]
+    fn noise_reports_single_frame_error() {
+        let cap = Cap::new();
+        let (mut tx, mut rx, mut dup) = ([0u8; 64], [0u8; 64], [0u8; 64]);
+        let mut n = node(0, true, true, false, &mut tx, &mut rx, &mut dup, &cap);
+        let errs = Rc::new(Cell::new(0u32));
+        let e = errs.clone();
+        n.bind_error(err::FRAME, move |_| e.set(e.get() + 1));
+
+        let mut junk = [0u8; 150];
+        let mut p = 0usize;
+        for _ in 0..10 {
+            junk[p..p + 4].copy_from_slice(&[0xAF, 0x65, 0x05, 0x09]);
+            p += 4;
+            for j in 0..9u8 {
+                junk[p] = j + 1;
+                p += 1;
+            }
+            junk[p..p + 2].copy_from_slice(&[0x00, 0x00]);
+            p += 2;
+        }
+        assert_eq!(p, 150);
+        assert_eq!(n.feed(&junk), 0);
+        assert_eq!(errs.get(), 1);
+        let st = n.stats();
+        assert_eq!((st.bad, st.resync, st.frames), (10, 0, 0));
+    }
+
+    #[test]
+    fn init_rejects_tiny_buffers() {
+        let cap = Cap::new();
+        let (mut tx, mut rx) = ([0u8; 2], [0u8; 2]);
+        let mut cfg = Config::new(&mut tx, &mut rx);
+        let b = cap.buf.clone();
+        cfg.write = Some(Box::new(move |bytes: &[u8]| {
+            b.borrow_mut().extend_from_slice(bytes)
+        }));
+        assert!(matches!(Node::new(cfg), Err(Error::BadArg)));
+    }
+
+    // ---- 空控制字与重同步开关 ----
+
+    #[test]
+    fn empty_ctrl_is_silent() {
+        let cap = Cap::new();
+        let (mut tx, mut rx, mut dup) = ([0u8; 64], [0u8; 64], [0u8; 64]);
+        let mut n = node(0, false, true, false, &mut tx, &mut rx, &mut dup, &cap);
+
+        let cmds = Rc::new(Cell::new(0u32));
+        let datas = Rc::new(Cell::new(0u32));
+        let errs = Rc::new(Cell::new(0u32));
+        let c = cmds.clone();
+        n.bind_cmd(5, move |_req, resp| {
+            c.set(c.get() + 1);
+            resp.code = err::NONE;
+        })
+        .unwrap();
+        let d = datas.clone();
+        n.bind_data(move |_| d.set(d.get() + 1));
+        let e = errs.clone();
+        n.bind_error(ERR_ANY, move |_| e.set(e.get() + 1));
+
+        // AF 00：地址/指令/长度/校验/回显全关 -> 静默丢弃
+        assert_eq!(n.feed(&[0xAF, 0x00]), 0);
+        assert_eq!((cmds.get(), datas.get(), errs.get()), (0, 0, 0));
+        assert_eq!(cap.count(), 0); // 不回任何应答
+        let st = n.stats();
+        assert_eq!((st.frames, st.bad, st.drop), (0, 0, 0));
+
+        // 丢完空控制字，紧跟的真帧照收
+        assert_eq!(n.feed(&[0xAF, 0x00, 0xAF, 0x24, 0x05]), 1);
+        assert_eq!(cmds.get(), 1);
+    }
+
+    #[test]
+    fn empty_ctrl_is_silent_in_strict_mode() {
+        let cap = Cap::new();
+        let (mut tx, mut rx) = ([0u8; 64], [0u8; 64]);
+        let mut n = node_strict(&mut tx, &mut rx, &cap);
+        let errs = Rc::new(Cell::new(0u32));
+        let e = errs.clone();
+        n.bind_error(ERR_ANY, move |_| e.set(e.get() + 1));
+
+        assert_eq!(n.feed(&[0xAF, 0x00]), 0);
+        assert_eq!(errs.get(), 0); // 不升级成 FRAME 错
+        assert_eq!(n.stats().bad, 0);
+    }
+
+    #[test]
+    fn af_in_payload_does_not_split_frame() {
+        let cap = Cap::new();
+        let (mut tx, mut rx, mut dup) = ([0u8; 64], [0u8; 64], [0u8; 64]);
+        let mut n = node(0, true, true, false, &mut tx, &mut rx, &mut dup, &cap);
+        let payload = [0xAF, 0xAF, 0x24, 0x05, 0x00, 0xAF];
+        n.send_cmd_data(0, 5, &payload).unwrap();
+        let frame = cap.bytes();
+        drop(n);
+
+        // 换一个干净节点收这一帧：数据域里的 AF 只当数据
+        let cap2 = Cap::new();
+        let (mut tx2, mut rx2, mut dup2) = ([0u8; 64], [0u8; 64], [0u8; 64]);
+        let mut m = node(0, true, true, false, &mut tx2, &mut rx2, &mut dup2, &cap2);
+        let len = Rc::new(Cell::new(99usize));
+        let l = len.clone();
+        m.bind_cmd_data(5, move |req, resp| {
+            l.set(req.data.len());
+            resp.code = err::NONE;
+        })
+        .unwrap();
+
+        assert_eq!(m.feed(&frame), 1); // 一整帧, 不是 3 帧
+        assert_eq!(len.get(), payload.len());
+    }
+
+    #[test]
+    fn resync_disabled_has_no_salvage() {
+        let cap = Cap::new();
+        let (mut tx, mut rx) = ([0u8; 64], [0u8; 64]);
+        let mut cfg = Config::new(&mut tx, &mut rx);
+        cfg.crc = true;
+        cfg.echo = true;
+        cfg.resync_tries = 0;
+        let b = cap.buf.clone();
+        let c = cap.cnt.clone();
+        cfg.write = Some(Box::new(move |bytes: &[u8]| {
+            b.borrow_mut().extend_from_slice(bytes);
+            c.set(c.get() + 1);
+        }));
+        let mut n = Node::new(cfg).unwrap();
+
+        let cmds = Rc::new(Cell::new(0u32));
+        let cl = cmds.clone();
+        n.bind_cmd(5, move |_req, resp| {
+            cl.set(cl.get() + 1);
+            resp.code = err::NONE;
+        })
+        .unwrap();
+        let errs = Rc::new(Cell::new(0u32));
+        let e = errs.clone();
+        n.bind_error(err::FRAME, move |_| e.set(e.get() + 1));
+
+        let inp = [
+            0xAF, 0x65, 0x05, 0x05, 0xAF, 0x24, 0x05, 0xAA, 0xBB, 0x00, 0x00,
+        ];
+        assert_eq!(n.feed(&inp), 0);
+        assert_eq!(cmds.get(), 0); // 不许凭数据里的 0xAF 起帧
+        assert_eq!(errs.get(), 1); // 坏帧本身照报
+    }
+
+    #[test]
+    fn crc_tail_not_fitting_invalidates_frame() {
+        let cap = Cap::new();
+        let (mut tx, mut rx) = ([0u8; 64], [0u8; 12]);
+        let mut cfg = Config::new(&mut tx, &mut rx);
+        cfg.crc = true;
+        cfg.echo = true;
+        let b = cap.buf.clone();
+        let c = cap.cnt.clone();
+        cfg.write = Some(Box::new(move |bytes: &[u8]| {
+            b.borrow_mut().extend_from_slice(bytes);
+            c.set(c.get() + 1);
+        }));
+        let mut n = Node::new(cfg).unwrap();
+
+        let cmds = Rc::new(Cell::new(0u32));
+        let cl = cmds.clone();
+        n.bind_cmd(5, move |_req, resp| {
+            cl.set(cl.get() + 1);
+            resp.code = err::NONE;
+        })
+        .unwrap();
+
+        // 1+1+3+3+4 = 12 字节刚好填满缓冲，但 CRC 没地方放
+        let bad = [0xAF, 0xDC, 1, 1, 1, 1, 1, 1, 5, 0, 0, 0, 0xAF, 0x24, 0x05];
+        assert_eq!(n.feed(&bad), 1); // 残帧丢弃，后面的真帧照收
+        assert_eq!(cmds.get(), 1);
+        let st = n.stats();
+        assert_eq!((st.drop, st.frames), (1, 1));
     }
 }

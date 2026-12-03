@@ -58,15 +58,19 @@
 | 默认对端 | `dst` | `dst` | `dst` | `0` | 发送时 `dst` 传 0 则用此值 |
 | 校验开关 | `crc` | `crc` | `crc` | `true` | 是否带 CRC16 |
 | 回显开关 | `echo` | `echo` | `echo` | `true` | 请求是否要求指令回显 |
+| 严格模式 | `require_crc` | `require_crc` | `require_crc` | `false` | 只接受带 CRC 的帧；`crc = false` 时强制关闭 |
 | 单轮超时 | `timeout_ms` | `timeout` | `timeout_ms` | 10 | 单位 ms，`0` 取默认 |
 | 事务预算 | `retry_budget_ms` | `retry_budget` | `retry_budget_ms` | 50 | 单位 ms，`0` 取默认 |
-| 发送缓冲 | `tx_buf` / `tx_cap` | `tx_buf`（切片） | `tx_buf`（切片） | 必填 | 同时用作重发副本 |
-| 接收缓冲 | `rx_buf` / `rx_cap` | `rx_buf` | `rx_buf` | 必填 | 需容纳最长一帧 |
-| 去重缓冲 | `dup_buf` / `dup_cap` | `dup_buf` | `dup_buf` | 可选 | 不传则不去重 |
+| 半帧静默超时 | `frame_idle_ms` | `frame_idle` | `frame_idle_ms` | 100 | 单位 ms，`0` = 关闭 |
+| 救帧次数 | `resync_tries` | `resync_tries` | `resync_tries` | 4 | 坏帧内最多重同步几次，`0` = 关闭救帧 |
+| 发送缓冲 | `tx_buf` / `tx_cap` | `tx_buf`（切片） | `tx_buf`（切片） | 必填 | 同时用作重发副本，≥ `FCCF_TX_MIN` |
+| 接收缓冲 | `rx_buf` / `rx_cap` | `rx_buf` | `rx_buf` | 必填 | 需容纳最长一帧，≥ `FCCF_RX_MIN` |
+| 去重缓冲 | `dup_buf` / `dup_cap` | `dup_buf` | `dup_buf` | 可选 | 不传（或只配一半）则不去重 |
 | 发送出口 | `write` / `ctx` | `write` / `ctx` | `write`（闭包） | 必填 | 把字节写到物理层 |
 
 **缓冲区尺寸**：一帧最长 = `2 + 3(目标) + 3(源) + 4(指令) + 4(长度) + 数据长 + 2(CRC)`。
 实际用到 2 字节指令、≤8 字节数据时，`16` 字节足够；建议按最大数据长度 + 18 预留。
+`tx_cap < 6` 或 `rx_cap < 4` 时初始化直接返回 `BadArg`。
 
 **`dst` 传 0 的含义**：不使用地址段（`addr_en = 0`），与本机 `addr` 无关。
 多节点总线上必须显式给 `dst`，否则所有节点都会收到。
@@ -221,12 +225,21 @@ void fccf_poll(fccf *n, uint32_t now_ms);                    /* 建议 1 ms 一�
 
 - 可一次喂一帧、半帧、多帧，或把多帧拆开喂。
 - 帧外字节（非 `0xAF`）静默丢弃，可自动重新同步。
-- 坏帧（CRC 错、超长）通过错误绑定上报 `0x04`，并回到寻找帧头的状态。
+- **控制字节为 `0x00` 的 `AF 00` 是无效帧**：不触发任何回调、不应答、不报错、不计入统计，
+  直接回到找帧头状态（`0x00` 中没有启用任何字段，这帧没有信息量）。
+- **长度一解出来就检查能否装进 `rx_cap`**，装不下立刻判坏帧，不再等齐（防止噪声声明的超大长度吞掉后续真帧）。
+- 数据域按长度逐字节拷贝，**不做帧头扫描**：数据里出现 `0xAF` 不会切帧、也不会多出帧。
+- 坏帧（CRC 错、超长、严格模式下无校验）先做**重同步**：从帧头之后找下一个 `0xAF` 重放，
+  能救出夹在坏帧里的合法帧；救不出来才回找帧头状态。`resync_tries = 0` 关闭该行为。
+  注意：此时坏帧数据域里的 `0xAF` 会被当作候选帧头重放一次，这是救帧的代价。
+- **一次 `feed` 最多上报一次** `0x04`，一段噪声不会刷爆错误回调。
+- 回调（指令/数据/应答/错误/`write`）内重入调用本函数会被忽略，返回 `0`，解析状态不受影响。
 
 `fccf_poll`：
 
 | 条件 | 动作 |
 | --- | --- |
+| 半帧断流超过 `frame_idle_ms` | 丢弃残帧并计入 `drop`（`frame_idle_ms = 0` 时关闭） |
 | 无在途事务 | 只更新内部时钟，直接返回 |
 | 距上次发送 < `timeout_ms` | 等待 |
 | 距上次发送 ≥ `timeout_ms` 且未超预算 | 原样重发 `tx_buf`，`retry++` |
@@ -235,6 +248,44 @@ void fccf_poll(fccf *n, uint32_t now_ms);                    /* 建议 1 ms 一�
 默认参数下：`t=0` 首发，`t=10/20/30/40` 各重发一次（共 5 次发送），`t=50` 判超时。
 
 > `now_ms` 必须是单调递增的毫秒计数（可用 `HAL_GetTick()`）。回绕由无符号差值处理，无需额外处理。
+> 半帧静默计时以"最后一批字节后的第一次 `poll`"为起点，`feed` 与 `poll` 的调用次序不会导致误丢。
+
+#### 抗干扰统计 `fccf_stats_get`
+
+```c
+void fccf_stats_get(const fccf *n, fccf_stats *out);   /* 只读快照, out 为空则忽略 */
+```
+
+| 字段 | 含义 |
+| --- | --- |
+| `frames` | 成功收齐的帧数 |
+| `bad` | 结构或 CRC 错误被丢弃的候选帧 |
+| `drop` | 超长（声明长度超出缓冲）/ 半帧静默超时 |
+| `resync` | 坏帧内部重新找到帧头的次数 |
+
+计数只增不减，用于判断线路质量：`bad` / `drop` 持续增长通常意味着波特率或校验配置不一致，
+或者总线上有别的设备在说话。
+
+#### 帧长预判 `fccf_frame_len`
+
+```c
+int fccf_frame_len(const uint8_t *data, uint32_t len);  /* 整帧字节数, -1 表示未知 */
+```
+
+按已收到的前缀推算整帧长度（含帧头与 CRC），纯函数，不依赖实例。用于串口中断判断
+"这帧收完了没有"，或在数据到达前提前拒绝超长帧。
+
+- `-1` 同时表示"还没收全"和"非法"，**不能**用它判断坏帧（坏帧由 `feed` 上报 `0x04`）。
+- 不做 CRC 校验，也不判断是否发给本机。
+- 与 Zig / Rust 版行为一致，返回值上限 `0x7FFFFFFF`（与 C 的 `int` 对齐）。
+
+```c
+fccf_frame_len((const uint8_t *)"\xAF\x05\x01\xFF", 4);  /* 259 */
+fccf_frame_len((const uint8_t *)"\xAF\x41", 2);          /* -1: 长度域还没到 */
+```
+
+> 纯结构推算：`AF 00`（控制字 `0x00`）会返回 `2`，因为从字节流看它就到第 2 字节为止；
+> 但 `feed` 会把它当无效帧丢弃。想判断"这是不是一帧能用的数据"要看回调，不要看 `frame_len`。
 
 ### 4.6 事务控制
 
@@ -365,10 +416,13 @@ pub const Config = struct {
     dst: u32 = 0,
     crc: bool = true,
     echo: bool = true,
+    require_crc: bool = false, // 严格模式: 只认带 CRC 的帧
     timeout: u32 = 10,
     retry_budget: u32 = 50,
-    tx_buf: []u8,           // 必填
-    rx_buf: []u8,           // 必填, len >= 2
+    frame_idle: u32 = 100,     // 半帧静默超时, 0 = 关闭
+    resync_tries: u32 = 4,     // 坏帧内最多重同步几次, 0 = 关闭救帧
+    tx_buf: []u8,           // 必填, len >= 6
+    rx_buf: []u8,           // 必填, len >= 4
     dup_buf: ?[]u8 = null,
     write: ?WriteFn = null, // 必填
     ctx: ?*anyopaque = null,
@@ -379,7 +433,7 @@ pub const Config = struct {
 
 | 方法 | 说明 |
 | --- | --- |
-| `Node.init(cfg) Error!Node` | 校验缓冲与地址；`write` 为空返回 `NoWrite` |
+| `Node.init(cfg) Error!Node` | 校验缓冲与地址；`write` 为空返回 `NoWrite`，缓冲过小返回 `BadArg` |
 | `bindCmd(cmd, fn, user) Error!void` | 该指令无数据时触发 |
 | `bindCmdData(cmd, fn, user) Error!void` | 该指令带数据时触发 |
 | `bindData(fn, user)` | 裸数据帧，不需要指令号 |
@@ -388,10 +442,11 @@ pub const Config = struct {
 | `sendCmd(dst, cmd) Error!void` | 只发指令；`cmd == 0` 返回 `BadArg` |
 | `sendCmdData(dst, cmd, data) Error!void` | 指令 + 数据 |
 | `sendData(dst, data) Error!void` | 裸数据帧 |
-| `feed(bytes) u32` | 返回完成帧数 |
+| `feed(bytes) u32` | 返回完成帧数（含坏帧里救出来的帧） |
 | `feedByte(b) bool` | 单字节喂入，收齐一帧返回 `true` |
-| `poll(now_ms)` | 驱动重发 / 超时 |
+| `poll(now_ms)` | 驱动重发 / 超时 / 半帧静默丢弃 |
 | `busy() bool` / `abort()` | 事务状态 / 放弃事务 |
+| `stats() Stats` | 抗干扰统计快照（`frames` / `bad` / `drop` / `resync`） |
 
 回调类型：
 
@@ -405,7 +460,45 @@ pub const ErrorFn= *const fn (n: *Node, code: u8, user: ?*anyopaque) void;
 `user` 是**每条绑定各自的**上下文指针，处理函数里用 `@ptrCast(@alignCast(user.?))` 取回。
 绑定表容量是编译期常量：`cmd_slots = 12`（两张表各一份）、`err_slots = 6`。
 
-### 5.3 示例
+### 5.3 顶层函数
+
+不属于 `Node`，可直接调用（C 版 `fccf_frame_len`、Rust 版 `frame_len` 行为相同）：
+
+| 函数 | 说明 |
+| --- | --- |
+| `frameLen(bytes: []const u8) ?usize` | 按已收到的前缀推算整帧长度；信息不足 / 帧头不对 / 字段非法返回 `null` |
+| `crc16(data: []const u8) u16` | CRC16-Modbus，返回值高字节即线上首字节 |
+
+`frameLen` 是纯函数，不读也不改 `Node` 的解析状态，用于 USART 中断里判断"这帧收完了没有"：
+
+```zig
+var buf: [256]u8 = undefined;
+var len: usize = 0;
+
+fn onRxByte(b: u8) void {
+    buf[len] = b;
+    len += 1;
+    if (fccf.frameLen(buf[0..len])) |total| {
+        if (len == total) {                 // 收满整帧
+            _ = node.feed(buf[0..len]);     // 交给库解析（含地址过滤、CRC、应答）
+            len = 0;
+        }
+    } else if (len >= buf.len) {            // 头部非法，或缓冲将溢出
+        len = 0;                            // 丢弃，重新找帧头
+    }
+}
+```
+
+它与编解码规则完全一致（多字节字段小端、`ctrl` 宽度编码、地址段与 CRC 各按标志位加长），
+但**不做 CRC 校验、不判断是否发给本机**。长度域收全后，即使数据还没到也能给出目标长度，
+可用于提前判断超长帧：
+
+```zig
+fccf.frameLen(&.{ 0xAF, 0x05, 0x01, 0xFF });  // 259 = 2 + 1 指令 + 1 长度 + 255 数据
+fccf.frameLen(&.{ 0xAF, 0x41 });              // null: 声明了长度域但还没收到
+```
+
+### 5.4 示例
 
 ```zig
 const fccf = @import("fccf.zig");
@@ -487,8 +580,11 @@ pub struct Config<'a> {
     pub dst: u32,
     pub crc: bool,
     pub echo: bool,
+    pub require_crc: bool,
     pub timeout_ms: u32,
     pub retry_budget_ms: u32,
+    pub frame_idle_ms: u32,
+    pub resync_tries: u32,
     pub tx_buf: &'a mut [u8],
     pub rx_buf: &'a mut [u8],
     pub dup_buf: Option<&'a mut [u8]>,
@@ -496,14 +592,14 @@ pub struct Config<'a> {
 }
 ```
 
-`Config::new(tx_buf, rx_buf)` 给出默认值（`crc/echo = true`、10 ms / 50 ms），
+`Config::new(tx_buf, rx_buf)` 给出默认值（`crc/echo = true`、10 ms / 50 ms / 100 ms、`require_crc = false`），
 再按需改字段。缓冲以可变借用传入，`Node<'a>` 的生命周期不超过缓冲。
 
 ### 6.2 `Node`
 
 | 方法 | 说明 |
 | --- | --- |
-| `Node::new(cfg) -> Result<Node>` | 校验缓冲、地址、`write` |
+| `Node::new(cfg) -> Result<Node>` | 校验缓冲（`TX_MIN` / `RX_MIN`）、地址、`write` |
 | `bind_cmd(cmd, f) -> Result<()>` | 该指令无数据时触发；`cmd == 0` 返回 `Err(BadArg)` |
 | `bind_cmd_data(cmd, f) -> Result<()>` | 该指令带数据时触发 |
 | `bind_data(f)` | 裸数据帧 |
@@ -512,10 +608,16 @@ pub struct Config<'a> {
 | `send_cmd(dst, cmd) -> Result<()>` | 只发指令 |
 | `send_cmd_data(dst, cmd, data) -> Result<()>` | 指令 + 数据 |
 | `send_data(dst, data) -> Result<()>` | 裸数据帧 |
-| `feed(bytes) -> u32` | 返回完成帧数 |
+| `feed(bytes) -> u32` | 返回完成帧数（含坏帧里救出来的帧） |
 | `feed_byte(b) -> bool` | 收齐一帧返回 `true` |
-| `poll(now_ms)` | 驱动重发 / 超时 |
+| `poll(now_ms)` | 驱动重发 / 超时 / 半帧静默丢弃 |
 | `busy() -> bool` / `abort()` | 事务状态 / 放弃事务 |
+| `stats() -> Stats` | 抗干扰统计快照（`frames` / `bad` / `drop` / `resync`） |
+
+Rust 的闭包拿不到 `&mut Node`，天然不会重入 `feed` / `poll`，无需额外保护。
+
+顶层函数（不在 `Node` 上）：`frame_len(bytes) -> Option<usize>` 按前缀推算整帧长度，
+`None` 表示信息不足或非法；`crc16(data) -> u16`。
 
 闭包类型（`a` 是 `Node` 的生命周期参数）：
 
@@ -607,6 +709,11 @@ fn main() -> Result<(), Error> {
 | 周期驱动 | `fccf_poll` | `poll` | `poll` |
 | 事务状态 | `fccf_busy` / `fccf_abort` | `busy` / `abort` | `busy` / `abort` |
 | CRC 计算 | `ModBusCRC16` | `crc16` | `crc16` |
+| 帧长预判 | `fccf_frame_len` | `frameLen` | `frame_len` |
+| 抗干扰统计 | `fccf_stats_get` | `stats` | `stats` |
+| 严格模式字段 | `require_crc` | `require_crc` | `require_crc` |
+| 半帧超时字段 | `frame_idle_ms` | `frame_idle` | `frame_idle_ms` |
+| 救帧次数字段 | `resync_tries` | `resync_tries` | `resync_tries` |
 
 ---
 
@@ -653,18 +760,41 @@ cfg.retry_budget_ms = 20;   /* 预算 = 单轮超时 → 到点直接判超时, 
 `resp->code` 直接用协议码（`FCCF_ERR_*`）。应用私有原因用 `0x30~0x6F` 区间，
 未知码对端会按 `0x7F` 处理但原样上报。要单独处理某个私有码，`fccf_bind_error(0x30, …)` 即可。
 
+### 8.7 抗干扰调参（总线不干净时）
+
+```c
+cfg.crc         = true;   /* 底线：没有 CRC 就没有抗干扰 */
+cfg.require_crc = true;   /* 只认带 CRC 的帧, 堵住 AF 24 05 这类噪声短帧 */
+cfg.frame_idle_ms = 100;  /* 半帧断流多久丢弃; 低波特率要放大到 > 一帧传输时间 */
+cfg.resync_tries  = 4;    /* 坏帧里找 0xAF 救帧; 设为 0 则坏帧直接丢弃 */
+```
+
+三步走：先开 `require_crc` 看 `bad` 是否下降；若 `drop` 涨，多半是声明长度和实际不符
+（对端缓冲更大或线路错位）；若 `resync` 频繁，说明帧被噪声切开，检查接地、共模与终端电阻。
+
+代价与例外：
+
+- `require_crc = true` 后，对端必须也发带 CRC 的帧；老设备混挂时不要开。
+- `frame_idle_ms` 太小会误杀慢速链路的长帧，太大则粘连风险上升；
+  取「最长帧传输时间 × 2」比较稳妥。
+- `resync_tries = 0` 会让"坏帧前缀 + 真帧"这种形态救不回来，但换来的是**绝不从数据里猜帧头**：
+  坏帧只上报一次 `0x04` 就丢弃。线路极脏且不能用 CRC 时可以考虑。
+
 ---
 
 ## 9. 集成检查清单
 
 - [ ] `poll` 周期 ≤ `timeout_ms / 2`（默认 5 ms 以内，建议 1 ms）
 - [ ] `now_ms` 单调递增；回绕安全（无符号差值）
-- [ ] `tx_buf` ≥ 最长帧；`rx_buf` ≥ 最长帧；用去重时 `dup_buf` ≥ 最长应答
+- [ ] `tx_buf` ≥ 最长帧（且 ≥ 6）；`rx_buf` ≥ 最长帧（且 ≥ 4）；用去重时 `dup_buf` ≥ 最长应答
 - [ ] `write` 回调不阻塞；若用 DMA，**必须保证 DMA 完成前 `tx_buf` 不被改写**
       （重发与下次编码都会覆盖它，建议 DMA 完成后再返回或做双缓冲）
 - [ ] 每条指令都绑上了处理函数，否则对端会收到 `0x01`；`cmd == 0` 不能绑
 - [ ] C / Zig 的绑定表槽位够用（默认各 12 条指令、6 条错误），内存紧时调小宏
-- [ ] 回调里不做长耗时操作，不在回调里发起新事务
+- [ ] 回调里不做长耗时操作，不在回调里发起新事务；重入 `feed` / `poll` 会被忽略
 - [ ] 多节点时每个节点 `addr` 唯一，且都不为 `0`
 - [ ] 主从两端 `crc` / `echo` 配置一致；混挂老固件时主机需允许降级到 `"OK"`/`"ER"`
+- [ ] 总线上有别的数据时打开 `require_crc`，并确认 `frame_idle_ms` > 最长帧传输时间
+- [ ] 不要用 `AF 00` 当空心跳（控制字 `0x00` 是无效帧，会被静默丢弃），改用 1 字节指令帧
+- [ ] 明确 `resync_tries` 取舍：要救帧留默认 4；宁可漏收也不猜，设 0
 - [ ] 串口波特率 ≥ 115200（9600 下单帧传输时间已超过 10 ms 超时，见 README「超时与重发」）

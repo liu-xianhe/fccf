@@ -32,6 +32,12 @@ pub const timeout_ms: u32 = 10;
 pub const retry_budget_ms: u32 = 50;
 pub const dedup_ms: u32 = retry_budget_ms + timeout_ms;
 
+/// 抗干扰参数：半帧静默超时 / 单个坏帧内的重同步次数上限 / 缓冲最小值
+pub const frame_idle_ms: u32 = 100;
+pub const resync_tries: u32 = 4;
+pub const rx_min: usize = 4;
+pub const tx_min: usize = 6;
+
 pub const addr_none: u32 = 0x000000;
 pub const addr_max: u32 = 0xFFFFFE;
 pub const addr_reserved: u32 = 0xFFFFFF;
@@ -89,6 +95,14 @@ pub const Response = struct {
     data: []const u8 = &.{},
 };
 
+/// 抗干扰统计：只增不减。bad/drop 长时间不涨说明线路干净。
+pub const Stats = struct {
+    frames: u32 = 0, // 成功收齐的帧
+    bad: u32 = 0, // 结构或 CRC 错误被丢弃的候选帧
+    drop: u32 = 0, // 超长(声明长度超出接收缓冲) / 半帧静默超时
+    resync: u32 = 0, // 坏帧内部重新找到帧头的次数
+};
+
 pub const WriteFn = *const fn (ctx: ?*anyopaque, bytes: []const u8) void;
 
 /// 指令处理：填 resp 即可，库负责组应答帧
@@ -105,8 +119,16 @@ pub const Config = struct {
     dst: u32 = addr_none,
     crc: bool = true,
     echo: bool = true,
+    /// 严格模式：只接受控制字节带 CRC 的帧（需 crc = true）。
+    /// 噪声里 0xAF 后跟一个 crc 位为 0 的控制字节就可能凑成"合法"短帧，
+    /// 这是误启动的主要来源；打开后误判概率降到 1/65536 每帧头。
+    require_crc: bool = false,
     timeout: u32 = timeout_ms,
     retry_budget: u32 = retry_budget_ms,
+    /// 半帧静默超时，0 = 关闭
+    frame_idle: u32 = frame_idle_ms,
+    /// 坏帧内最多重同步几次（从坏帧字节里找 0xAF 救出真帧），0 = 关闭救帧
+    resync_tries: u32 = resync_tries,
     tx_buf: []u8,
     rx_buf: []u8,
     dup_buf: ?[]u8 = null,
@@ -128,7 +150,7 @@ const ErrBind = struct {
 
 const State = enum { head, ctrl, dst, src, user, len, data, crc, done };
 
-const Step = enum { more, frame, fail };
+const Step = enum { more, frame, fail, over };
 
 // ---------------- 工具 ----------------
 
@@ -162,6 +184,33 @@ pub fn crc16(data: []const u8) u16 {
         }
     }
     return @byteSwap(crc);
+}
+
+/// 已收到 `bytes` 这个前缀时，整帧一共该有多少字节（含帧头与 CRC）。
+/// 信息还不够（长度域都没收全）、帧头不对、或字段非法时返回 null。
+///
+/// 纯函数，不读也不改 Node 的解析状态——USART 中断靠它判断"这帧收完了"。
+/// 规则与 encode/decode 完全一致：多字节字段小端，ctrl 的宽度编码决定字段大小。
+pub fn frameLen(bytes: []const u8) ?usize {
+    if (bytes.len < 2 or bytes[0] != head_flag) return null;
+    const cb = bytes[1];
+    const us: usize = @intCast(widthBytes(@intCast((cb & (3 << user_pos)) >> user_pos)));
+    const ls: usize = @intCast(widthBytes(@intCast((cb & (3 << len_pos)) >> len_pos)));
+    var need: usize = 2;
+    if (cb & ctrl_addr_en != 0) need += @as(usize, addr_bytes);
+    if (cb & ctrl_m_s != 0) need += @as(usize, addr_bytes);
+    need += us; // 指令字段
+    if (bytes.len < need + ls) return null; // 长度域还没收全，算不出来
+    var ulen: usize = 0;
+    for (0..ls) |i| {
+        ulen |= @as(usize, bytes[need + i]) << @as(u5, @intCast(8 * i));
+    }
+    // 长度域最大 4 字节, 32 位平台上 need + ls + ulen 可能溢出 -> 视为非法
+    need = std.math.add(usize, need + ls, ulen) catch return null;
+    if (cb & ctrl_crc != 0) need += 2;
+    // 与 C 版 int 返回值对齐: 超过 int32 可表达的帧视为非法
+    if (need > 0x7FFFFFFF) return null;
+    return need;
 }
 
 fn findBind(tbl: []CmdBind, cmd: u32) ?*CmdBind {
@@ -205,6 +254,11 @@ pub const Node = struct {
     ctrl: u8 = 0,
     frame: Frame = .{},
 
+    in_cb: bool = false, // 正在用户回调里：重入的 feed/poll 直接忽略
+    rx_dirty: bool = false, // 上一拍 poll 之后收到过字节
+    last_rx_ms: u32 = 0, // 静默计时起点(第一次安静的 poll)
+    stat: Stats = .{},
+
     pending: bool = false,
     timer_valid: bool = false,
     pend_echo: bool = false,
@@ -234,7 +288,8 @@ pub const Node = struct {
     err_cnt: usize = 0,
 
     pub fn init(cfg: Config) Error!Node {
-        if (cfg.tx_buf.len == 0 or cfg.rx_buf.len < 2) return Error.BadArg;
+        // 缓冲连最短的帧都装不下就不让初始化，免得后面出半初始化的实例
+        if (cfg.tx_buf.len < tx_min or cfg.rx_buf.len < rx_min) return Error.BadArg;
         if (cfg.addr > addr_max) return Error.BadArg;
         if (cfg.write == null) return Error.NoWrite;
 
@@ -242,6 +297,7 @@ pub const Node = struct {
         if (n.cfg.timeout == 0) n.cfg.timeout = timeout_ms;
         if (n.cfg.retry_budget == 0) n.cfg.retry_budget = retry_budget_ms;
         if (n.cfg.retry_budget < n.cfg.timeout) n.cfg.retry_budget = n.cfg.timeout;
+        if (!n.cfg.crc) n.cfg.require_crc = false; // 本机不校验时严格模式无从谈起
         return n;
     }
 
@@ -322,7 +378,10 @@ pub const Node = struct {
         self.retry = 0;
         self.timer_valid = false;
 
-        self.cfg.write.?(self.cfg.ctx, self.cfg.tx_buf[0..total]);
+        const w = self.cfg.write.?;
+        self.in_cb = true; // write 里重入本实例的 feed/poll 会被忽略
+        w(self.cfg.ctx, self.cfg.tx_buf[0..total]);
+        self.in_cb = false;
     }
 
     fn encode(
@@ -415,7 +474,23 @@ pub const Node = struct {
         }
     }
 
-    fn goData(self: *Node) void {
+    /// 进入数据域。返回 false 表示声明的长度装不进接收缓冲 -> 立即判坏帧。
+    /// 这是"不被噪声吞掉真帧"的关键：噪声的 ctrl 常把长度域解释成一个很大的数，
+    /// 若无条件等齐，后面的合法帧会全被吃进这个假帧里。
+    fn goData(self: *Node) bool {
+        const tail: u32 = if (self.ctrl & ctrl_crc != 0) 2 else 0;
+        const cap: u32 = @intCast(self.cfg.rx_buf.len);
+        const room: u32 = if (cap > self.pos) cap - self.pos else 0;
+
+        self.frame.data = &.{};
+        if (room < tail or self.data_len > room - tail) {
+            // 装不下: 这一帧作废。need 此时已是 0, 状态若留在 .len/.user,
+            // 下一字节会做 8*(width-0)=32 位移 -> 移位溢出。退回 .head 但保留 pos,
+            // 让 rxResync 仍能扫描已收字节。
+            self.st = .head;
+            return false;
+        }
+
         if (self.data_len > 0) {
             self.data_start = self.pos;
             self.st = .data;
@@ -423,41 +498,45 @@ pub const Node = struct {
         } else {
             self.goCrc();
         }
+        return true;
     }
 
-    fn goLen(self: *Node) void {
+    fn goLen(self: *Node) bool {
         if (self.len_size > 0) {
             self.st = .len;
             self.need = self.len_size;
             self.value = 0;
-        } else {
-            self.data_len = 0;
-            self.goData();
+            return true;
         }
+        self.data_len = 0;
+        return self.goData();
     }
 
-    fn goUser(self: *Node) void {
+    fn goUser(self: *Node) bool {
         if (self.user_size > 0) {
             self.st = .user;
             self.need = self.user_size;
             self.value = 0;
-        } else {
-            self.frame.cmd = 0;
-            self.goLen();
+            return true;
         }
+        self.frame.cmd = 0;
+        return self.goLen(); // data_len 为 0，但仍可能放不下帧尾 CRC
     }
 
-    fn goSrc(self: *Node) void {
+    fn goSrc(self: *Node) bool {
         if (self.ctrl & ctrl_m_s != 0) {
             self.st = .src;
             self.need = addr_bytes;
             self.value = 0;
-        } else {
-            self.frame.src = 0;
-            self.goUser();
+            return true;
         }
+        self.frame.src = 0;
+        return self.goUser();
     }
 
+    /// .more 继续，.frame 收齐一帧，.fail 结构/校验错误，.over 长度或容量越界。
+    /// 失败时不复位解析状态（由调用方决定重同步还是彻底复位），
+    /// 这样已收字节还能被重新扫描，救出夹在坏帧里的真帧。
     fn rxByte(self: *Node, b: u8) Step {
         if (self.st == .head) {
             if (b != head_flag) return .more;
@@ -468,15 +547,26 @@ pub const Node = struct {
             return .more;
         }
 
-        if (self.pos >= self.cfg.rx_buf.len) {
-            self.rxReset();
-            return .fail;
-        }
+        if (self.pos >= self.cfg.rx_buf.len) return .over;
         self.cfg.rx_buf[self.pos] = b;
         self.pos += 1;
 
+        // 自检: 除 .ctrl(此时 need 未赋值)外, 进入字段状态时 need 必须 >= 1,
+        // 否则 8*(width-need) 会超出移位宽度。正常不可达; 到了就丢弃重同步。
+        if (self.st != .ctrl and self.need == 0) {
+            self.st = .head;
+            return .fail;
+        }
+
         switch (self.st) {
             .ctrl => {
+                // 空控制字：地址/指令/长度/校验/回显全关，承载零信息，按噪声丢弃
+                if (b == 0) {
+                    self.rxReset();
+                    return .more;
+                }
+                // 严格模式：无校验的候选帧一律不认
+                if (self.cfg.require_crc and b & ctrl_crc == 0) return .fail;
                 self.ctrl = b;
                 self.user_size = widthBytes(@intCast((b & (3 << user_pos)) >> user_pos));
                 self.len_size = widthBytes(@intCast((b & (3 << len_pos)) >> len_pos));
@@ -491,8 +581,8 @@ pub const Node = struct {
                     self.st = .dst;
                     self.need = addr_bytes;
                     self.value = 0;
-                } else {
-                    self.goSrc();
+                } else if (!self.goSrc()) {
+                    return .over; // 整帧放不下接收缓冲
                 }
             },
             .dst => {
@@ -500,7 +590,7 @@ pub const Node = struct {
                 self.need -= 1;
                 if (self.need == 0) {
                     self.frame.dst = self.value;
-                    self.goSrc();
+                    if (!self.goSrc()) return .over;
                 }
             },
             .src => {
@@ -508,7 +598,7 @@ pub const Node = struct {
                 self.need -= 1;
                 if (self.need == 0) {
                     self.frame.src = self.value;
-                    self.goUser();
+                    if (!self.goUser()) return .over;
                 }
             },
             .user => {
@@ -516,7 +606,7 @@ pub const Node = struct {
                 self.need -= 1;
                 if (self.need == 0) {
                     self.frame.cmd = self.value;
-                    self.goLen();
+                    if (!self.goLen()) return .over;
                 }
             },
             .len => {
@@ -524,7 +614,7 @@ pub const Node = struct {
                 self.need -= 1;
                 if (self.need == 0) {
                     self.data_len = self.value;
-                    self.goData();
+                    if (!self.goData()) return .over; // 声明的长度超出接收缓冲
                 }
             },
             .data => {
@@ -539,10 +629,7 @@ pub const Node = struct {
                 self.need -= 1;
                 if (self.need == 0) {
                     const calc = crc16(self.cfg.rx_buf[0 .. self.pos - 2]);
-                    if (calc != @as(u16, @truncate(self.value))) {
-                        self.rxReset();
-                        return .fail;
-                    }
+                    if (calc != @as(u16, @truncate(self.value))) return .fail;
                     self.st = .done;
                 }
             },
@@ -550,6 +637,51 @@ pub const Node = struct {
         }
 
         return if (self.st == .done) .frame else .more;
+    }
+
+    /// 坏帧重同步：噪声可能把一帧切开，坏帧的字节里往往藏着真正的帧头。
+    /// 从当前帧头之后找下一个 0xAF 重放一遍，救出嵌在里面的合法帧。
+    /// 重放次数有上限；源区间在写指针之后，边读边写不会自我覆盖。
+    fn rxResync(self: *Node) u32 {
+        var end = self.pos;
+        var tries: u32 = 0;
+
+        while (tries < self.cfg.resync_tries and end >= 2) : (tries += 1) {
+            var start: u32 = 0;
+            var k: u32 = 1;
+            while (k < end) : (k += 1) {
+                if (self.cfg.rx_buf[k] == head_flag) {
+                    start = k;
+                    break;
+                }
+            }
+            if (start == 0) break;
+
+            self.rxReset();
+            var r: Step = .more;
+            k = start;
+            while (k < end) : (k += 1) {
+                r = self.rxByte(self.cfg.rx_buf[k]);
+                if (r != .more) break;
+            }
+            self.stat.resync += 1;
+
+            switch (r) {
+                .frame => { // 夹在坏帧里的合法帧
+                    self.handleFrame();
+                    self.rxReset();
+                    self.stat.frames += 1;
+                    return 1;
+                },
+                .more => return 0, // 半帧：留着等后续字节，静默超时兜底
+                else => {
+                    end = self.pos; // 又坏一次，用更短的前缀再试
+                },
+            }
+        }
+
+        self.rxReset();
+        return 0;
     }
 
     fn isReplyToMe(self: *Node, f: *const Frame) bool {
@@ -576,7 +708,11 @@ pub const Node = struct {
 
         const b = findBind(first, f.cmd) orelse findBind(second, f.cmd);
         if (b) |bb| {
-            if (bb.f) |fun| fun(self, f, resp, bb.user);
+            if (bb.f) |fun| {
+                self.in_cb = true;
+                fun(self, f, resp, bb.user);
+                self.in_cb = false;
+            }
         } else {
             resp.code = Err.unknown_cmd; // 未绑定的指令号
             resp.data = &.{};
@@ -588,7 +724,11 @@ pub const Node = struct {
         var b = findErr(self.err_binds[0..self.err_cnt], code);
         if (b == null) b = findErr(self.err_binds[0..self.err_cnt], err_any);
         if (b) |bb| {
-            if (bb.f) |fun| fun(self, code, bb.user);
+            if (bb.f) |fun| {
+                self.in_cb = true;
+                fun(self, code, bb.user);
+                self.in_cb = false;
+            }
         }
     }
 
@@ -650,7 +790,11 @@ pub const Node = struct {
             ) catch return;
         };
 
-        if (self.cfg.write) |w| w(self.cfg.ctx, self.cfg.tx_buf[0..total]);
+        if (self.cfg.write) |w| {
+            self.in_cb = true; // write 里重入本实例的 feed/poll 会被忽略
+            w(self.cfg.ctx, self.cfg.tx_buf[0..total]);
+            self.in_cb = false;
+        }
 
         if (self.cfg.dup_buf) |dup| {
             if (total <= dup.len) {
@@ -672,7 +816,11 @@ pub const Node = struct {
 
         if (self.isReplyToMe(&f)) {
             self.pending = false;
-            if (self.reply_fn) |cb| cb(self, &f, self.reply_user);
+            if (self.reply_fn) |cb| {
+                self.in_cb = true;
+                cb(self, &f, self.reply_user);
+                self.in_cb = false;
+            }
             return;
         }
 
@@ -683,7 +831,11 @@ pub const Node = struct {
         if (self.dup_valid and self.cfg.dup_buf != null and fp == self.dup_crc and
             self.dup_len > 0 and (self.tick_ms -% self.dup_tick) < dedup_ms)
         {
-            if (self.cfg.write) |w| w(self.cfg.ctx, self.cfg.dup_buf.?[0..self.dup_len]);
+            if (self.cfg.write) |w| {
+                self.in_cb = true;
+                w(self.cfg.ctx, self.cfg.dup_buf.?[0..self.dup_len]);
+                self.in_cb = false;
+            }
             return;
         }
 
@@ -692,7 +844,11 @@ pub const Node = struct {
             self.dispatchCmd(&f, &resp);
             if (!self.pending) self.sendReply(&f, &resp);
         } else {
-            if (self.data_fn) |cb| cb(self, &f, self.data_user);
+            if (self.data_fn) |cb| {
+                self.in_cb = true;
+                cb(self, &f, self.data_user);
+                self.in_cb = false;
+            }
             if (!self.pending) self.sendReply(&f, null);
         }
 
@@ -701,32 +857,72 @@ pub const Node = struct {
 
     /// 喂入字节：返回是否收齐一帧
     pub fn feedByte(self: *Node, b: u8) bool {
+        if (self.in_cb) return false; // 回调里重入：忽略
+        self.rx_dirty = true;
         return switch (self.rxByte(b)) {
             .frame => blk: {
                 self.handleFrame();
                 self.rxReset();
+                self.stat.frames += 1;
                 break :blk true;
             },
-            .fail => blk: {
-                self.emitError(Err.frame);
-                break :blk false;
-            },
             .more => false,
+            else => |s| blk: {
+                if (s == .over) self.stat.drop += 1 else self.stat.bad += 1;
+                const rescued = self.rxResync();
+                self.emitError(Err.frame);
+                break :blk rescued > 0;
+            },
         };
     }
 
     /// 喂入一段字节：返回完成的帧数
     pub fn feed(self: *Node, bytes: []const u8) u32 {
+        if (self.in_cb) return 0; // 回调里重入：丢弃这批字节
         var frames: u32 = 0;
+        var reported = false;
+        if (bytes.len > 0) self.rx_dirty = true;
+
         for (bytes) |b| {
-            if (self.feedByte(b)) frames += 1;
+            switch (self.rxByte(b)) {
+                .frame => {
+                    self.handleFrame();
+                    self.rxReset();
+                    self.stat.frames += 1;
+                    frames += 1;
+                },
+                .more => {},
+                else => |s| {
+                    if (s == .over) self.stat.drop += 1 else self.stat.bad += 1;
+                    frames += self.rxResync();
+                    // 一段噪声只上报一次，避免抖动的线路把上层回调刷爆
+                    if (!reported) {
+                        reported = true;
+                        self.emitError(Err.frame);
+                    }
+                },
+            }
         }
         return frames;
     }
 
-    /// 周期驱动（建议 1 ms）：超时重发 / 超时上报
+    /// 周期驱动（建议 1 ms）：超时重发 / 超时上报 / 半帧静默丢弃
     pub fn poll(self: *Node, now: u32) void {
+        if (self.in_cb) return; // 回调里重入：忽略这一拍
         self.tick_ms = now;
+
+        // 静默计时：以"最后一批字节之后的第一次 poll"为起点
+        if (self.rx_dirty) {
+            self.last_rx_ms = now;
+            self.rx_dirty = false;
+        }
+        if (self.st != .head and self.cfg.frame_idle != 0 and
+            now -% self.last_rx_ms >= self.cfg.frame_idle)
+        {
+            self.rxReset();
+            self.stat.drop += 1;
+        }
+
         if (!self.pending) return;
 
         if (!self.timer_valid) {
@@ -744,7 +940,11 @@ pub const Node = struct {
             return;
         }
 
-        if (self.cfg.write) |w| w(self.cfg.ctx, self.cfg.tx_buf[0..self.tx_len]);
+        if (self.cfg.write) |w| {
+            self.in_cb = true;
+            w(self.cfg.ctx, self.cfg.tx_buf[0..self.tx_len]);
+            self.in_cb = false;
+        }
         self.retry += 1;
         self.timer_ms = now;
     }
@@ -755,6 +955,11 @@ pub const Node = struct {
 
     pub fn abort(self: *Node) void {
         self.pending = false;
+    }
+
+    /// 抗干扰统计快照
+    pub fn stats(self: *const Node) Stats {
+        return self.stat;
     }
 };
 
@@ -1080,4 +1285,310 @@ test "绑定: 表满返回 NoSpace" {
         try n.bindCmd(i, onCmd, null);
     }
     try testing.expectError(Error.NoSpace, n.bindCmd(200, onCmd, null));
+}
+
+// ---- frameLen: 纯函数, 与编解码规则一致 ----
+
+test "frameLen: 各档帧长度" {
+    // 指令 5, 无地址无校验
+    try testing.expectEqual(@as(?usize, 3), frameLen(&[_]u8{ 0xAF, 0x24, 0x05 }));
+    // 回显应答: 指令 + 1 字节数据
+    try testing.expectEqual(@as(?usize, 5), frameLen(&[_]u8{ 0xAF, 0x25, 0x05, 0x01, 0x00 }));
+    // 带 CRC: AF 65 05 01 00 + 2
+    try testing.expectEqual(@as(?usize, 7), frameLen(&[_]u8{ 0xAF, 0x65, 0x05, 0x01, 0x00, 0x45, 0xFF }));
+    // 主从地址: 2 + 3 + 3 + 1
+    try testing.expectEqual(
+        @as(?usize, 9),
+        frameLen(&[_]u8{ 0xAF, 0xB4, 0xA5, 0x00, 0x00, 0x01, 0x00, 0x00, 0x05 }),
+    );
+    // 裸数据帧: 2 + 1 长度 + 4 数据
+    try testing.expectEqual(
+        @as(?usize, 7),
+        frameLen(&[_]u8{ 0xAF, 0x01, 0x04, 0x01, 0x02, 0x03, 0x04 }),
+    );
+}
+
+test "frameLen: 信息不足或帧头不对返回 null" {
+    try testing.expectEqual(@as(?usize, null), frameLen(&[_]u8{}));
+    try testing.expectEqual(@as(?usize, null), frameLen(&[_]u8{0xAF}));
+    try testing.expectEqual(@as(?usize, null), frameLen(&[_]u8{ 0xAE, 0x24, 0x05 }));
+    // ctrl=0x44 声明了 1 字节指令, 但只收到帧头 + ctrl
+    try testing.expectEqual(@as(?usize, null), frameLen(&[_]u8{ 0xAF, 0x44 }));
+    // ctrl=0x41 声明了长度域, 但长度字节还没到
+    try testing.expectEqual(@as(?usize, null), frameLen(&[_]u8{ 0xAF, 0x41 }));
+    // 4 字节长度域全 FF -> 超出 int32 可表达范围, 视为非法
+    try testing.expectEqual(
+        @as(?usize, null),
+        frameLen(&[_]u8{ 0xAF, 0x07, 0x01, 0xFF, 0xFF, 0xFF, 0xFF }),
+    );
+}
+
+test "frameLen: 长度域未收全时能算出目标长度" {
+    // ctrl=0x05: 1 字节指令 + 1 字节长度; 长度值 0xFF -> 整帧 2+1+1+255 = 259
+    try testing.expectEqual(@as(?usize, 259), frameLen(&[_]u8{ 0xAF, 0x05, 0x01, 0xFF }));
+    // 数据还没到, 但目标长度已确定; 收满后长度不变
+    var buf: [259]u8 = undefined;
+    buf[0] = 0xAF;
+    buf[1] = 0x05;
+    buf[2] = 0x01;
+    buf[3] = 0xFF;
+    try testing.expectEqual(@as(?usize, 259), frameLen(buf[0..]));
+}
+
+test "frameLen: 与编码器输出一致" {
+    Capture.clear();
+    var n = try makeNode(0x0000A5, true, true, false);
+    try n.sendCmd(0x000001, 5);
+    const sent = Capture.slice();
+    try testing.expectEqual(@as(?usize, sent.len), frameLen(sent));
+    // 截断到任意前缀: 要么信息不足返回 null, 要么等于完整长度
+    var i: usize = 0;
+    while (i < sent.len) : (i += 1) {
+        if (frameLen(sent[0..i])) |len| {
+            try testing.expectEqual(@as(usize, sent.len), len);
+        }
+    }
+}
+
+// ---- 抗干扰 / 健壮性：无关数据既不能误开帧，也不能吞掉真帧 ----
+
+fn makeNodeStrict(addr: u32) !Node {
+    return Node.init(.{
+        .addr = addr,
+        .crc = true,
+        .echo = true,
+        .require_crc = true,
+        .tx_buf = &tx_buf,
+        .rx_buf = &rx_buf,
+        .write = Capture.write,
+    });
+}
+
+var g_reenter: i64 = -1;
+fn onCmdReenter(n: *Node, req: *const Frame, resp: *Response, _: ?*anyopaque) void {
+    const junk = [_]u8{ 0xAF, 0xFF, 0x12, 0x34, 0x56, 0x78 };
+    g_cmd_cnt += 1;
+    g_cmd = req.cmd;
+    g_reenter = @intCast(n.feed(&junk));
+    resp.code = Err.none;
+}
+
+test "抗干扰: 严格模式拒收无 CRC 帧" {
+    Capture.clear();
+    var n = try makeNodeStrict(0);
+    try n.bindCmd(5, onCmd, null);
+    g_cmd_cnt = 0;
+    try testing.expectEqual(@as(u32, 0), n.feed(&[_]u8{ 0xAF, 0x24, 0x05 }));
+    try testing.expectEqual(@as(u32, 0), g_cmd_cnt);
+    try testing.expectEqual(@as(usize, 0), Capture.len);
+    try testing.expectEqual(@as(u32, 1), n.feed(&[_]u8{ 0xAF, 0x65, 0x05, 0x01, 0x00, 0x45, 0xFF }));
+    try testing.expectEqual(@as(u32, 1), g_cmd_cnt);
+}
+
+test "抗干扰: 坏帧里救出真帧" {
+    Capture.clear();
+    var n = try makeNode(0, true, true, false);
+    try n.bindCmd(5, onCmd, null);
+    g_cmd_cnt = 0;
+    // 外层假帧 + 内嵌真帧 AF 24 05 + 坏 CRC
+    const f = n.feed(&[_]u8{ 0xAF, 0x65, 0x05, 0x05, 0xAF, 0x24, 0x05, 0xAA, 0xBB, 0x00, 0x00 });
+    try testing.expectEqual(@as(u32, 1), f);
+    try testing.expectEqual(@as(u32, 1), g_cmd_cnt);
+    try expectFrame(Capture.slice(), "AF 65 05 01 00 45 FF");
+}
+
+test "抗干扰: 声明长度超缓冲不吞后续真帧" {
+    Capture.clear();
+    var n = try makeNode(0, true, true, false);
+    try n.bindCmd(5, onCmd, null);
+    g_cmd_cnt = 0;
+    // ctrl=0x05 声明 255 字节数据(缓冲只有 64)，紧跟一个真帧
+    const f = n.feed(&[_]u8{ 0xAF, 0x05, 0x05, 0xFF, 0xAF, 0x24, 0x05 });
+    try testing.expectEqual(@as(u32, 1), f);
+    try testing.expectEqual(@as(u32, 1), g_cmd_cnt);
+    try testing.expectEqual(@as(u32, 1), n.stats().drop);
+}
+
+test "抗干扰: 4 KB 噪声不误启动" {
+    Capture.clear();
+    var n = try makeNodeStrict(0);
+    try n.bindCmd(5, onCmd, null);
+    n.bindData(onData, null);
+    g_cmd_cnt = 0;
+    g_data_cnt = 0;
+
+    var seed: u32 = 0x12345678;
+    var got: u32 = 0;
+    var chunk: [32]u8 = undefined;
+    var k: u32 = 0;
+    while (k < 128) : (k += 1) {
+        for (&chunk) |*p| {
+            seed = seed *% 1664525 +% 1013904223;
+            p.* = @truncate(seed >> 16);
+        }
+        got += n.feed(&chunk);
+        n.poll(k);
+    }
+    try testing.expectEqual(@as(u32, 0), got);
+    try testing.expectEqual(@as(u32, 0), g_cmd_cnt);
+    try testing.expectEqual(@as(u32, 0), g_data_cnt);
+    try testing.expectEqual(@as(usize, 0), Capture.len);
+
+    // 噪声之后状态仍然干净
+    try testing.expectEqual(@as(u32, 1), n.feed(&[_]u8{ 0xAF, 0x65, 0x05, 0x01, 0x00, 0x45, 0xFF }));
+    try testing.expectEqual(@as(u32, 1), g_cmd_cnt);
+}
+
+test "抗干扰: 半帧静默超时丢弃" {
+    Capture.clear();
+    var n = try makeNode(0, false, true, false);
+    try n.bindCmd(5, onCmd, null);
+    g_cmd_cnt = 0;
+    g_len = 99;
+    _ = n.feed(&[_]u8{ 0xAF, 0x25, 0x05, 0x01 }); // 还差 1 字节数据
+    n.poll(0);
+    n.poll(50);
+    try testing.expectEqual(@as(u32, 0), g_cmd_cnt);
+    n.poll(101); // 静默超过 frame_idle_ms
+    try testing.expectEqual(@as(u32, 1), n.stats().drop);
+
+    try testing.expectEqual(@as(u32, 1), n.feed(&[_]u8{ 0xAF, 0x24, 0x05 }));
+    try testing.expectEqual(@as(u32, 1), g_cmd_cnt);
+    try testing.expectEqual(@as(u32, 0), g_len); // 没有被残帧污染成"带 1 字节数据"
+}
+
+test "抗干扰: 回调里重入 feed 被忽略" {
+    Capture.clear();
+    var n = try makeNode(0, false, true, false);
+    try n.bindCmd(5, onCmdReenter, null);
+    g_cmd_cnt = 0;
+    g_reenter = -1;
+    try testing.expectEqual(@as(u32, 1), n.feed(&[_]u8{ 0xAF, 0x24, 0x05 }));
+    try testing.expectEqual(@as(u32, 1), g_cmd_cnt);
+    try testing.expectEqual(@as(i64, 0), g_reenter);
+    try expectFrame(Capture.slice(), "AF 25 05 01 00");
+}
+
+test "抗干扰: 一段噪声只上报一次 FRAME" {
+    var n = try makeNode(0, true, true, false);
+    try n.bindError(Err.frame, onErrFrame, null);
+    g_err_frame = 0;
+    var junk: [150]u8 = undefined;
+    var p: usize = 0;
+    for (0..10) |_| {
+        junk[p] = 0xAF;
+        junk[p + 1] = 0x65;
+        junk[p + 2] = 0x05;
+        junk[p + 3] = 0x09;
+        p += 4;
+        for (0..9) |j| {
+            junk[p] = @intCast(j + 1);
+            p += 1;
+        }
+        junk[p] = 0x00;
+        junk[p + 1] = 0x00;
+        p += 2;
+    }
+    try testing.expectEqual(@as(usize, 150), p);
+    try testing.expectEqual(@as(u32, 0), n.feed(&junk));
+    try testing.expectEqual(@as(u32, 1), g_err_frame);
+    try testing.expectEqual(@as(u32, 10), n.stats().bad);
+    try testing.expectEqual(@as(u32, 0), n.stats().resync);
+}
+
+// ---- 空控制字与重同步开关 ----
+
+test "AF 00 是空控制字: 静默丢弃, 不触发也不报错" {
+    Capture.clear();
+    var n = try makeNode(0, false, true, false);
+    try n.bindCmd(5, onCmd, null);
+    n.bindData(onData, null);
+    try n.bindError(err_any, onErrFrame, null);
+    g_cmd_cnt = 0;
+    g_data_cnt = 0;
+    g_err_frame = 0;
+
+    try testing.expectEqual(@as(u32, 0), n.feed(&[_]u8{ 0xAF, 0x00 }));
+    try testing.expectEqual(@as(u32, 0), g_cmd_cnt);
+    try testing.expectEqual(@as(u32, 0), g_data_cnt);
+    try testing.expectEqual(@as(usize, 0), Capture.len); // 不回任何应答
+    try testing.expectEqual(@as(u32, 0), g_err_frame); // 不报错
+    const st = n.stats();
+    try testing.expectEqual(@as(u32, 0), st.frames + st.bad + st.drop);
+
+    // 丢完空控制字, 紧跟的真帧照收
+    try testing.expectEqual(@as(u32, 1), n.feed(&[_]u8{ 0xAF, 0x00, 0xAF, 0x24, 0x05 }));
+    try testing.expectEqual(@as(u32, 1), g_cmd_cnt);
+    try testing.expectEqual(@as(u32, 5), g_cmd);
+}
+
+test "AF 00 在严格模式下同样静默丢弃" {
+    Capture.clear();
+    var n = try makeNodeStrict(0);
+    try n.bindError(err_any, onErrFrame, null);
+    g_err_frame = 0;
+    try testing.expectEqual(@as(u32, 0), n.feed(&[_]u8{ 0xAF, 0x00 }));
+    try testing.expectEqual(@as(u32, 0), g_err_frame);
+    try testing.expectEqual(@as(u32, 0), n.stats().bad);
+}
+
+test "数据域里的 AF 不切帧" {
+    Capture.clear();
+    var n = try makeNode(0, true, true, false);
+    try n.bindCmdData(5, onCmd, null);
+    const payload = [_]u8{ 0xAF, 0xAF, 0x24, 0x05, 0x00, 0xAF };
+    try n.sendCmdData(0, 5, &payload);
+    const frame = Capture.slice();
+
+    // 换一个干净节点收这一帧
+    var m = try makeNode(0, true, true, false);
+    try m.bindCmdData(5, onCmd, null);
+    g_cmd_cnt = 0;
+    g_len = 99;
+    try testing.expectEqual(@as(u32, 1), m.feed(frame));
+    try testing.expectEqual(@as(u32, 1), g_cmd_cnt);
+    try testing.expectEqual(@as(u32, payload.len), g_len);
+}
+
+test "resync_tries = 0 关闭救帧" {
+    Capture.clear();
+    var n = try Node.init(.{
+        .crc = true,
+        .echo = true,
+        .resync_tries = 0,
+        .tx_buf = &tx_buf,
+        .rx_buf = &rx_buf,
+        .write = Capture.write,
+    });
+    try n.bindCmd(5, onCmd, null);
+    try n.bindError(Err.frame, onErrFrame, null);
+    g_cmd_cnt = 0;
+    g_err_frame = 0;
+
+    const f = n.feed(&[_]u8{ 0xAF, 0x65, 0x05, 0x05, 0xAF, 0x24, 0x05, 0xAA, 0xBB, 0x00, 0x00 });
+    try testing.expectEqual(@as(u32, 0), f);
+    try testing.expectEqual(@as(u32, 0), g_cmd_cnt); // 不许凭数据里的 0xAF 起帧
+    try testing.expectEqual(@as(u32, 1), g_err_frame); // 坏帧本身照报
+}
+
+test "字段收齐但帧尾 CRC 放不下: 整帧作废, 不做越界移位" {
+    Capture.clear();
+    var small: [12]u8 = undefined;
+    var n = try Node.init(.{
+        .crc = true,
+        .echo = true,
+        .tx_buf = &tx_buf,
+        .rx_buf = &small,
+        .write = Capture.write,
+    });
+    try n.bindCmd(5, onCmd, null);
+    g_cmd_cnt = 0;
+
+    // 1+1+3+3+4 = 12 字节刚好填满缓冲, 但 CRC 没地方放
+    const bad = [_]u8{ 0xAF, 0xDC, 1, 1, 1, 1, 1, 1, 5, 0, 0, 0, 0xAF, 0x24, 0x05 };
+    try testing.expectEqual(@as(u32, 1), n.feed(&bad)); // 残帧丢弃, 真帧照收
+    try testing.expectEqual(@as(u32, 1), g_cmd_cnt);
+    const st = n.stats();
+    try testing.expectEqual(@as(u32, 1), st.drop);
+    try testing.expectEqual(@as(u32, 1), st.frames);
 }

@@ -124,7 +124,7 @@ void app_send_data(void)
 
 ## 配置：`fccf_config`
 
-用 `fccf_config_default()` 拿默认值（`crc = true`、`echo = true`、10 ms / 50 ms），再改需要的字段。
+用 `fccf_config_default()` 拿默认值（`crc = true`、`echo = true`、10 ms / 50 ms / 100 ms），再改需要的字段。
 
 | 字段 | 类型 | 默认 | 说明 |
 | --- | --- | --- | --- |
@@ -132,11 +132,14 @@ void app_send_data(void)
 | `dst` | `uint32_t` | `0` | 默认对端地址；发送时 `dst` 传 0 则用它 |
 | `crc` | `bool` | `true` | 帧尾是否带 CRC16 |
 | `echo` | `bool` | `true` | 请求是否要求指令回显 |
+| `require_crc` | `bool` | `false` | 严格模式：只接受带 CRC 的帧；`crc = false` 时强制关闭 |
 | `timeout_ms` | `uint32_t` | `10` | 单轮超时；`0` 取默认 |
 | `retry_budget_ms` | `uint32_t` | `50` | 事务总预算；`0` 取默认，小于 `timeout_ms` 会被抬高 |
-| `tx_buf` / `tx_cap` | `uint8_t *` / `uint32_t` | — | **必填**；同时用作重发副本 |
-| `rx_buf` / `rx_cap` | `uint8_t *` / `uint32_t` | — | **必填**；需容纳最长一帧 |
-| `dup_buf` / `dup_cap` | `uint8_t *` / `uint32_t` | `NULL` | 可选；给了才启用重发去重 |
+| `frame_idle_ms` | `uint32_t` | `100` | 半帧静默超时；`0` = 关闭 |
+| `resync_tries` | `uint32_t` | `4` | 坏帧内最多重同步几次；`0` = 关闭救帧 |
+| `tx_buf` / `tx_cap` | `uint8_t *` / `uint32_t` | — | **必填**；同时用作重发副本，至少 `FCCF_TX_MIN`(6) |
+| `rx_buf` / `rx_cap` | `uint8_t *` / `uint32_t` | — | **必填**；需容纳最长一帧，至少 `FCCF_RX_MIN`(4) |
+| `dup_buf` / `dup_cap` | `uint8_t *` / `uint32_t` | `NULL` | 可选；给了才启用重发去重（只配一半视为不去重） |
 | `write` | `fccf_write_fn` | `NULL` | **必填**；`void (*)(void *ctx, const uint8_t *data, uint32_t len)` |
 | `ctx` | `void *` | `NULL` | 透传给 `write` |
 
@@ -152,7 +155,8 @@ void app_send_data(void)
 fccf_status fccf_init(fccf *n, const fccf_config *cfg);
 ```
 
-`n`、`cfg`、`tx_buf`、`rx_buf` 任一为空返回 `FCCF_BAD_ARG`；`addr > 0xFFFFFE` 同样。
+`n`、`cfg`、`tx_buf`、`rx_buf` 任一为空返回 `FCCF_BAD_ARG`；`addr > 0xFFFFFE` 同样；
+缓冲小于 `FCCF_TX_MIN` / `FCCF_RX_MIN` 也返回 `FCCF_BAD_ARG`（不留下半初始化的实例）。
 会 `memset` 整个实例——**同时清空所有绑定**，可重复调用做复位（丢弃在途事务与半截帧）。
 
 ### 接收处理绑定
@@ -216,11 +220,61 @@ fccf_status fccf_send_data    (fccf *n, uint32_t dst, const void *data, uint32_t
 ```c
 int  fccf_feed(fccf *n, const uint8_t *data, uint32_t len);  /* 返回本次收齐的帧数 */
 void fccf_poll(fccf *n, uint32_t now_ms);                    /* 建议 1 ms 一次 */
+void fccf_stats_get(const fccf *n, fccf_stats *out);         /* 抗干扰统计快照 */
 ```
 
 - `feed` 可以喂半帧、多帧、拆开喂；帧外字节自动丢弃并重新同步。
+- 长度一解出来就检查能否装进 `rx_cap`，装不下立刻判坏帧——不会被噪声声明的超大长度吞掉后续真帧。
+- 坏帧先尝试**重同步**：从帧头之后找下一个 `0xAF` 重放，救出夹在坏帧里的真帧。
+- 一次 `feed` 内最多上报一次 `FCCF_ERR_FRAME`，噪声不会刷爆回调。
+- 回调（含 `write`）里重入 `feed` / `poll` 会被忽略，返回 0，解析状态不受影响。
 - `poll` 用单调递增的毫秒计数（`HAL_GetTick()` 即可），回绕由无符号差值处理。
+- 控制字节为 `0x00` 的 `AF 00` 是无效帧：不触发回调、不应答、不报错、不计数，直接丢弃。
+- 数据域按长度拷贝，不做帧头扫描；数据里的 `0xAF` 不会切帧。
+- `poll` 还负责丢弃半帧：断流超过 `frame_idle_ms` 的残帧会被清掉并计入 `drop`。
 - 默认参数：`t=0` 首发，`t=10/20/30/40` 各重发一次，`t=50` 判超时并触发 `FCCF_ERR_TIMEOUT` 绑定。
+
+```c
+fccf_stats st;
+fccf_stats_get(&node, &st);
+/* st.frames 收齐的帧; st.bad 结构/CRC 错; st.drop 超长或半帧超时; st.resync 重同步次数 */
+```
+
+### 帧长预判
+
+```c
+int fccf_frame_len(const uint8_t *data, uint32_t len);  /* 整帧字节数, -1 表示未知 */
+```
+
+按「已经收到了 `data` 这 `len` 个字节的前缀」推算整帧一共该有多少字节（含帧头与 CRC）。
+纯函数，不依赖 `fccf` 实例、不读也不改解析状态，适合在串口中断里判断"这帧收完没有"。
+
+```c
+static uint8_t rx[256];
+static uint32_t rx_len;
+
+/* USART 中断: 只判断"收满了没有", 解析留给主循环 */
+void USART1_IRQHandler(void)
+{
+    if (rx_len >= sizeof(rx)) rx_len = 0;   /* 缓冲满仍无完整帧: 丢弃重来 */
+    rx[rx_len++] = uart_read_byte();
+
+    int total = fccf_frame_len(rx, rx_len);
+    if (total > 0 && rx_len == (uint32_t)total) {
+        fccf_feed(&node, rx, rx_len);       /* 也可只置标志, 主循环里 feed */
+        rx_len = 0;
+    }
+}
+```
+
+- 长度域收全后，即使数据还没到也能给出目标长度，可用来提前拒绝超长帧。
+- **`-1` 同时表示"还没收全"和"非法"**，不要拿它判断坏帧——坏帧由 `feed` 通过错误绑定上报 `FCCF_ERR_FRAME`。
+- 不做 CRC 校验，也不判断是否发给本机。
+
+```c
+fccf_frame_len((const uint8_t *)"\xAF\x05\x01\xFF", 4);  /* 259: 2+1指令+1长度+255数据 */
+fccf_frame_len((const uint8_t *)"\xAF\x41", 2);          /* -1: 声明了长度域但还没收到 */
+```
 
 ### 事务
 
@@ -254,6 +308,7 @@ void fccf_abort(fccf *n);        /* 放弃在途事务, 不触发错误回调 */
 | `FCCF_USER_POS` / `FCCF_LEN_POS` | 2 / 0 | 指令宽度、长度宽度的位置 |
 | `FCCF_ADDR_BYTES` / `FCCF_ADDR_MAX` / `FCCF_ADDR_RESERVED` | 3 / `0xFFFFFE` / `0xFFFFFF` | 地址固定 3 字节小端 |
 | `FCCF_TIMEOUT_MS` / `FCCF_RETRY_BUDGET_MS` / `FCCF_RETRY_MAX` / `FCCF_DEDUP_MS` | 10 / 50 / 4 / 60 | 超时与去重 |
+| `FCCF_FRAME_IDLE_MS` / `FCCF_RESYNC_TRIES` / `FCCF_RX_MIN` / `FCCF_TX_MIN` | 100 / 4 / 4 / 6 | 抗干扰：半帧超时 / 重同步上限 / 缓冲下限 |
 | `FCCF_ERR_*` / `FCCF_ERR_ANY` | — | 应答错误码 / 错误兜底绑定 |
 
 `fccf.h` 里另有绑定表容量：`FCCF_CMD_SLOTS`（12）、`FCCF_ERR_SLOTS`（6）。
@@ -284,10 +339,13 @@ cc -std=c99 -Wall -Wextra -I../src fccf_test.c ../src/fccf.c ../src/crc.c -o fcc
    或改用双缓冲，否则线上会出现半截帧。
 2. **`poll` 必须周期性调用**，否则不会重发、也不会报超时。周期建议 ≤ `timeout_ms / 2`。
 3. **单工事务**：同一时刻只允许一个在途请求，第二次发送返回 `FCCF_TX_BUSY`。
-4. **回调里不要发起新事务**：`on_cmd` 返回后库会立即组应答，此时再发帧会打乱在途状态。
-   需要主动上报时置个标志，回主循环再发。
+4. **回调里可以发帧**（会独占 `pending`，库会跳过自动应答），但**不要重入 `feed` / `poll`**：
+   重入会被忽略（返回 0），不会改写解析状态。需要主动上报时也可以置标志，回主循环再发。
 5. **`addr = 0` 的节点不做地址过滤**，会接收所有无地址帧；多节点总线上每个节点地址必须唯一且非 0。
 6. 主从两端 `crc` / `echo` 配置要一致；混挂老固件时主机需能接受 `"OK"` / `"ER"` 应答。
 7. 串口波特率建议 ≥ 115200。9600 下单帧传输时间已超过 10 ms 单轮超时。
-8. **绑定表是实例内的静态数组**：`fccf` 结构体会因此变大（默认约 12×2 条指令绑定 + 6 条错误绑定），
+8. **总线上有别的数据时打开 `cfg.require_crc`**：否则 `AF 24 05` 这类 3 字节组合会被当成合法帧。
+   同时确认 `frame_idle_ms` 大于最长帧的传输时间（低波特率要放大）。
+   `resync_tries = 0` 可关掉"从坏帧里找 `0xAF` 救帧"，代价是救不回夹在坏帧里的真帧。
+9. **绑定表是实例内的静态数组**：`fccf` 结构体会因此变大（默认约 12×2 条指令绑定 + 6 条错误绑定），
    内存紧的 MCU 可以把 `FCCF_CMD_SLOTS` / `FCCF_ERR_SLOTS` 调小。

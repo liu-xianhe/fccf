@@ -7,9 +7,9 @@
 
 | 实现 | 源文件 | 用例 | 当前结果 |
 | --- | --- | --- | --- |
-| C | `c/src/fccf.c`、`c/src/crc.c` | `crc_test` 3 条 + `fccf_test` 66 条 | 69/69 通过 |
-| Zig | `zig/fccf.zig` | 20 个 `test` 块 | 20/20 通过 |
-| Rust | `rust/src/lib.rs` | 18 个 `#[test]` + 1 doctest | 19/19 通过 |
+| C | `c/src/fccf.c`、`c/src/crc.c` | `crc_test` 3 条 + `fccf_test` 141 条 | 144/144 通过 |
+| Zig | `zig/fccf.zig` | 36 个 `test` 块 | 36/36 通过 |
+| Rust | `rust/src/lib.rs` | 34 个 `#[test]` + 1 doctest | 35/35 通过 |
 
 ---
 
@@ -103,7 +103,7 @@ test result: ok. 1 passed; 0 failed
 | `ModBusCRC16("123456789", 9) == 0x374B` | 对齐 CRC-16/MODBUS 标准值 `0x4B37`（本实现返回字节交换形式） |
 | `ModBusCRC16(zeros, 0) == 0xFFFF` | 空输入返回初值 |
 
-### 3.2 协议、绑定与事务（`c/test/fccf_test.c`，66 条 / 28 组）
+### 3.2 协议、绑定与事务（`c/test/fccf_test.c`，141 条 / 47 组）
 
 | # | 组 | 断言数 | 覆盖点 |
 | --- | --- | --- | --- |
@@ -135,8 +135,27 @@ test result: ok. 1 passed; 0 failed
 | 26 | 错误兜底绑定 | 2 | 未匹配的错误落到 `FCCF_ERR_ANY`，`FRAME` 仍走精确绑定 |
 | 27 | 绑定表槽位 | 14 | 同号覆盖不占槽；写满后返回 `FCCF_NO_SPACE` |
 | 28 | 发送参数校验 | 3 | `cmd == 0`、空指针带长度、绑定 `cmd == 0` 均为 `FCCF_BAD_ARG` |
+| 29 | 帧长预判：各档 | 5 | `AF 24 05`→3、`AF 25 05 01 00`→5、带 CRC→7、主从地址→9、裸数据→7 |
+| 30 | 帧长预判：失败 | 5 | 空指针 / 不足 2 字节 / 帧头错 / 指令域没收全 / 长度域没收全 → `-1` |
+| 31 | 帧长预判：数据未到 | 1 | `AF 05 01 FF` → 259（2 + 1 指令 + 1 长度 + 255 数据） |
+| 32 | 帧长预判：超长 | 1 | 4 字节长度域全 `FF` → 溢出/超 `int` 上限 → `-1` |
+| 33 | 帧长预判 vs 编码器 | 12 | 编码输出的每段前缀：要么 `-1`，要么等于整帧长 |
+| 34 | 严格模式 | 3 | `require_crc` 下无 CRC 帧被拒；带 CRC 帧正常收 |
+| 35 | 坏帧里救真帧 | 2 | 外层假帧 CRC 错，重同步救出内嵌的 `AF 24 05` |
+| 36 | 超长声明 | 2 | 声明 255 字节数据（缓冲 64）→ 立刻判坏帧，后面的真帧照收 |
+| 37 | 4 KB 噪声 | 3 | 伪随机 4096 字节不产生任何帧；之后仍能正常收帧 |
+| 38 | 半帧静默超时 | 3 | 断流 100 ms 丢残帧；后续帧不被污染成"带 1 字节数据" |
+| 39 | 回调重入 | 3 | 回调里 `feed` 返回 0，正在处理的帧与应答不受影响 |
+| 40 | 噪声只报一次 | 3 | 150 字节 / 10 个坏候选帧 → 只触发 1 次 `FRAME` |
+| 41 | 抗干扰统计 | 3 | `bad`/`frames`/`resync` 对得上；空指针不崩 |
+| 42 | 长度边界 | 3 | 58 字节负载恰好填满 64 字节缓冲，收得下 |
+| 43 | 缓冲下限 | 1 | 2 字节缓冲拒绝初始化 |
+| 44 | 空控制字 AF 00 | 9 | 不触发回调、不应答、不报错、不计数；后续真帧照收；严格模式同样静默 |
+| 45 | 数据域含 AF | 3 | 一帧数据里塞 `AF AF 24 05 00 AF`，仍是一整帧 |
+| 46 | 关闭救帧 | 5 | `resync_tries = 0`：坏帧里的 `0xAF` 不再起帧，坏帧照报 |
+| 47 | CRC 无处安放 | 4 | 12 字节帧刚好填满缓冲、CRC 没位置：整帧作废计入 `drop`，不做越界移位 |
 
-### 3.3 Zig（20 条）
+### 3.3 Zig（36 条）
 
 `编码: 点对点回显`、`编码: 主从地址`、`编码: 指令 + 数据 + 校验`、`编码: 裸数据帧`、
 `解码: 带校验帧通过`、`解码: 校验错误上报 FRAME`、`从机: 回显应答`、
@@ -144,15 +163,31 @@ test result: ok. 1 passed; 0 failed
 `绑定: 用户指针按指令区分`、`绑定: 裸数据帧不需要指令`、`绑定: 错误按码 + 兜底`、
 `从机: 老式失败应答带错误码`、`地址过滤: 非本机静默丢弃`、`主机: 应答配对`、
 `重发: 10 ms x 5 次后超时`、`去重: 窗口内只执行一次`、`去重: 窗口外重新执行`、
-`绑定: 表满返回 NoSpace`
+`绑定: 表满返回 NoSpace`、`frameLen: 各档帧长度`、`frameLen: 信息不足或帧头不对返回 null`、
+`frameLen: 长度域未收全时能算出目标长度`、`frameLen: 与编码器输出一致`、
+`抗干扰: 严格模式拒收无 CRC 帧`、`抗干扰: 坏帧里救出真帧`、`抗干扰: 声明长度超缓冲不吞后续真帧`、
+`抗干扰: 4 KB 噪声不误启动`、`抗干扰: 半帧静默超时丢弃`、`抗干扰: 回调里重入 feed 被忽略`、
+`抗干扰: 一段噪声只上报一次 FRAME`、`AF 00 是空控制字: 静默丢弃, 不触发也不报错`、
+`AF 00 在严格模式下同样静默丢弃`、`数据域里的 AF 不切帧`、`resync_tries = 0 关闭救帧`、
+`字段收齐但帧尾 CRC 放不下: 整帧作废, 不做越界移位`
 
-### 3.4 Rust（18 条 + 1 doctest）
+`frameLen: 与编码器输出一致` 把编码器实际输出的每个前缀都喂给 `frameLen`：返回非 `null` 时必须等于
+完整帧长，保证「预判长度」和「编码长度」不会各算一套。
+
+### 3.4 Rust（34 条 + 1 doctest）
 
 `encode_point_to_point_echo`、`encode_with_address`、`encode_cmd_with_crc_and_data`、
 `encode_data_frame`、`decode_crc_ok_and_bad`、`slave_echo_reply`、`unbound_cmd_replies_unknown`、
 `cmd_data_binding`、`cmd_table_fallback`、`per_binding_capture`、`data_binding_without_cmd`、
 `error_by_code_and_fallback`、`slave_legacy_error_reply`、`address_filter_silent`、
-`reply_pairing`、`retry_then_timeout`、`dedup_window`、`two_frames_in_one_feed`
+`reply_pairing`、`retry_then_timeout`、`dedup_window`、`two_frames_in_one_feed`、
+`frame_len_vectors`、`frame_len_rejects_incomplete_or_bad`、`frame_len_before_data_arrives`、
+`frame_len_matches_encoder`、`strict_mode_rejects_frames_without_crc`、
+`resync_rescues_frame_inside_bad_frame`、`oversized_length_does_not_swallow_next_frame`、
+`noise_4kb_no_false_start`、`half_frame_dropped_after_idle`、`noise_reports_single_frame_error`、
+`init_rejects_tiny_buffers`、`empty_ctrl_is_silent`、`empty_ctrl_is_silent_in_strict_mode`、
+`af_in_payload_does_not_split_frame`、`resync_disabled_has_no_salvage`、
+`crc_tail_not_fitting_invalidates_frame`
 
 ---
 
@@ -171,7 +206,8 @@ test result: ok. 1 passed; 0 failed
 | 纯数据帧 | `AF 01 04 01 02 03 04` | `send_data`，`cmd=0`，4 字节数据 |
 | 指令数据应答 | `AF 25 0A 01 00` | 指令 10 回显成功 |
 | 未绑定指令应答 | `AF 25 07 01 01` | 指令 7 未绑 → `0x01` |
-| 心跳 | `AF 00` | 全字段关闭 |
+| 心跳 | `AF 04 05` | 1 字节指令，无校验无地址 |
+| 无效空帧 | `AF 00` | 控制字 `0x00` → 静默丢弃，不触发回调、不应答、不报错 |
 
 CRC 基准：
 
@@ -222,6 +258,31 @@ TEST(cmd_cnt == 1);
 
 新增向量后同步更新 Zig / Rust 测试，保持三套一致。
 
+### 6.1 抗干扰用例怎么写
+
+噪声类用例的关键是**固定种子**，不要用真随机，否则 CI 上偶发失败：
+
+```c
+/* 伪随机噪声: 固定种子 -> 结果可复现 */
+uint32_t seed = 0x12345678u;
+for (k = 0; k < 128; k++) {
+    for (j = 0; j < 32; j++) {
+        seed = seed * 1664525u + 1013904223u;
+        chunk[j] = (uint8_t)(seed >> 16);
+    }
+    got += fccf_feed(&n, chunk, 32);
+}
+TEST(got == 0);          /* 严格模式 + CRC 下不该凑出任何帧 */
+TEST(cmd_cnt == 0);
+```
+
+要点：
+
+- 噪声用例一定要配 `require_crc = true`，否则 `AF 00` 这类两字节组合会被当成合法帧（这是设计允许的）。
+- 「救真帧」用例的构造方式：外层控制字节声明 `n` 字节数据，把真帧塞进数据域，帧尾给两字节错 CRC。
+- 「半帧超时」用例必须按顺序调 `poll`：先 `poll(0)` 让静默计时起点落到"最后一批字节之后"，再 `poll(idle+1)`。
+- 统计断言比"帧数对不对"更能定位问题：`bad` 涨说明 CRC/结构错，`drop` 涨说明长度或静默超时。
+
 ---
 
 ## 7. 常见问题
@@ -235,6 +296,9 @@ TEST(cmd_cnt == 1);
 | `cargo test` 卡在下载 | 无网络 | `cargo test --offline`；本项目无依赖 |
 | 超时用例不通过 | `poll` 的时间序列不对 | 用例用假时钟从 0 递推到 60 ms，不依赖真实时间 |
 | 去重用例不通过 | 没给 `dup_buf` | `setup(..., dedup=true)` 才启用了去重 |
+| 噪声用例偶发收到帧 | 用了真随机或没开严格模式 | 固定种子；配 `require_crc = true` |
+| 半帧超时用例不触发 | `poll` 没先打一拍 | 先 `poll(t0)` 再 `poll(t0 + idle + 1)` |
+| 误报 `bad` 而不是 `drop` | 长度装得下但 CRC 错 | 两类都算坏帧，只是统计口径不同 |
 
 ---
 
