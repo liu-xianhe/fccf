@@ -1,2 +1,12 @@
 *.out
+*.o
+*.exe
+*.pdb
 *.gch
+.workbuddy
+
+# 构建缓存
+.zigcache/
+zig-cache/
+zig-out/
+rust/target/
