@@ -10,6 +10,8 @@
 zig-cache/
 zig-out/
 rust/target/
+__pycache__/
+*.pyc
 
 # Verilog 仿真产物
 verilog/sim/*.vvp

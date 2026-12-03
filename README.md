@@ -1,16 +1,16 @@
 # FCCF
 
-轻量级、可裁剪的串行帧通信协议，提供 C99 / Zig / Rust 三套等价软件实现，以及可综合的 Verilog IP 核。
+轻量级、可裁剪的串行帧通信协议，提供 C99 / Zig / Rust / Python 四套等价软件实现，以及可综合的 Verilog IP 核。
 
 面向 UART / SPI 这类**没有成帧能力**的低速裸字节流接口，用最少的字节把「地址 + 指令 + 数据」打包成一帧，
 并通过可变宽度的控制字节，让简单的场景（心跳包 2 字节）和复杂场景（3 字节地址 + 4 字节指令）共用同一套格式。
 
 适用于 FPGA / MCU / MPU / PC，接收端为逐字节状态机，天然支持数据流（分包到达）解析。
 
-> 项目状态：协议、编码器、解码器、主从事务均已完成；C / Zig / Rust 三套软件实现与 Verilog IP 核
+> 项目状态：协议、编码器、解码器、主从事务均已完成；C / Zig / Rust / Python 四套软件实现与 Verilog IP 核
 > 通过同一组帧向量，RTL 编码器与 C 编码器逐字节 diff 一致；
 > 剩余联调与硬件实测项见 [已知问题与路线图](#已知问题与路线图)。
-> 帧格式为 **v0.3**、接口/行为为 **v0.4.2**（按指令号绑定 + 三档发送 + 抗干扰加固），与 v0.1 不兼容，见[变更记录](#变更记录)。
+> 协议为 **v0.4.4**（v0.3 帧格式 + 全字段小端 CRC）、接口/行为为 **v0.4.2**（按指令号绑定 + 三档发送 + 抗干扰加固），与 v0.1 不兼容，见[变更记录](#变更记录)。
 
 ## 目录
 
@@ -605,7 +605,7 @@ fccf_stats_get(&n, &st);   /* frames / bad / drop / resync */
 
 ## API
 
-三套实现（C / Zig / Rust）接口一一对应，主流程四步：**配置结构体初始化 → 按指令号绑定处理 → 发送 → 喂字节 + 周期驱动**。
+四套实现（C / Zig / Rust / Python）接口一一对应，主流程四步：**配置结构体初始化 → 按指令号绑定处理 → 发送 → 喂字节 + 周期驱动**。
 
 ### 接收处理：按指令号绑定
 
@@ -668,27 +668,28 @@ fccf_poll(&node, now_ms());                /* 1 ms 一次, 驱动超时重发与
 | 地址 | `dst == 0` | 不出现 |
 | | 否则 | 3 字节；本机也有地址时再加 3 字节源地址 |
 
-### 三语言对照
+### 四语言对照
 
-| 能力 | C | Zig | Rust |
-| --- | --- | --- | --- |
-| 默认配置 | `fccf_config_default()` | `Config{}` 字段默认值 | `Config::new(tx, rx)` |
-| 初始化 | `fccf_init(&n, &cfg)` | `Node.init(cfg)!` | `Node::new(cfg)?` |
-| 绑定指令 | `fccf_bind_cmd` | `bindCmd` | `bind_cmd` |
-| 绑定指令+数据 | `fccf_bind_cmd_data` | `bindCmdData` | `bind_cmd_data` |
-| 绑定裸数据 | `fccf_bind_data` | `bindData` | `bind_data` |
-| 绑定应答 | `fccf_bind_reply` | `bindReply` | `bind_reply` |
-| 绑定错误 | `fccf_bind_error` | `bindError` | `bind_error` |
-| 发送指令 | `fccf_send_cmd` | `sendCmd` | `send_cmd` |
-| 发送指令+数据 | `fccf_send_cmd_data` | `sendCmdData` | `send_cmd_data` |
-| 发送数据 | `fccf_send_data` | `sendData` | `send_data` |
-| 喂字节 | `fccf_feed` | `feed` / `feedByte` | `feed` / `feed_byte` |
-| 周期驱动 | `fccf_poll` | `poll` | `poll` |
-| 事务状态 | `fccf_busy` / `fccf_abort` | `busy` / `abort` | `busy` / `abort` |
+| 能力 | C | Zig | Rust | Python |
+| --- | --- | --- | --- | --- |
+| 默认配置 | `fccf_config_default()` | `Config{}` 字段默认值 | `Config::new(tx, rx)` | `Config()` 字段默认值 |
+| 初始化 | `fccf_init(&n, &cfg)` | `Node.init(cfg)!` | `Node::new(cfg)?` | `Node(cfg)` |
+| 绑定指令 | `fccf_bind_cmd` | `bindCmd` | `bind_cmd` | `bind_cmd` |
+| 绑定指令+数据 | `fccf_bind_cmd_data` | `bindCmdData` | `bind_cmd_data` | `bind_cmd_data` |
+| 绑定裸数据 | `fccf_bind_data` | `bindData` | `bind_data` | `bind_data` |
+| 绑定应答 | `fccf_bind_reply` | `bindReply` | `bind_reply` | `bind_reply` |
+| 绑定错误 | `fccf_bind_error` | `bindError` | `bind_error` | `bind_error` |
+| 发送指令 | `fccf_send_cmd` | `sendCmd` | `send_cmd` | `send_cmd` |
+| 发送指令+数据 | `fccf_send_cmd_data` | `sendCmdData` | `send_cmd_data` | `send_cmd_data` |
+| 发送数据 | `fccf_send_data` | `sendData` | `send_data` | `send_data` |
+| 喂字节 | `fccf_feed` | `feed` / `feedByte` | `feed` / `feed_byte` | `feed` |
+| 周期驱动 | `fccf_poll` | `poll` | `poll` | `poll` |
+| 事务状态 | `fccf_busy` / `fccf_abort` | `busy` / `abort` | `busy` / `abort` | `busy` / `abort` |
 
-三语言都有顶层纯函数用于**帧长预判**：按已收到的前缀推算整帧长度，供串口中断判断"这帧收完没有"，
+四套实现都有顶层纯函数用于**帧长预判**：按已收到的前缀推算整帧长度，供串口中断判断"这帧收完没有"，
 不读也不改节点状态。C `fccf_frame_len`（返回 `-1` 表示未知）、
-Zig `fccf.frameLen`（`?usize`）、Rust `fccf::frame_len`（`Option<usize>`），三者行为一致。
+Zig `fccf.frameLen`（`?usize`）、Rust `fccf::frame_len`（`Option<usize>`）、
+Python `fccf.frame_len`（返回 `-1` 表示未知），四者行为一致。
 
 以上是软件事务层 API；**[Verilog IP 核](verilog/README.md)** 只做帧编解码（不含回调绑定、超时重发与去重），
 用 `valid/ready` 字节流接口，行为与 `rx_byte` / `fccf_encode` 对齐。
@@ -696,7 +697,7 @@ Zig `fccf.frameLen`（`?usize`）、Rust `fccf::frame_len`（`Option<usize>`）�
 完整接口说明——配置字段含义、返回值表、绑定查找规则、各语言完整示例、集成检查清单——
 见 **[docs/API.md](docs/API.md)**。按语言分开的说明在同目录：
 [c/README.md](c/README.md) · [zig/README.md](zig/README.md) · [rust/README.md](rust/README.md) ·
-[verilog/README.md](verilog/README.md)。
+[python/README.md](python/README.md) · [verilog/README.md](verilog/README.md)。
 
 ## 目录结构
 
@@ -721,6 +722,10 @@ fccf/
 │   ├── README.md         Rust 接口说明与最小示例
 │   ├── Cargo.toml
 │   └── src/lib.rs        Rust 版实现（34 条测试 + doctest）
+├── python/
+│   ├── README.md         Python 接口说明与最小示例
+│   ├── fccf.py           Python 版实现（46 条测试）
+│   └── test_fccf.py      标准库 unittest 用例
 ├── verilog/
 │   ├── README.md         IP 核接口 / 参数 / 集成说明
 │   ├── Makefile / run.sh 编译、仿真、C↔RTL 向量 diff
@@ -734,21 +739,22 @@ fccf/
 │       ├── tb_fccf.v     43 条断言的 testbench
 │       └── gen_vectors.c C 侧参考向量生成器
 ├── docs/
-│   ├── API.md            C/Zig/Rust 接口参考：配置 / 回调 / 发送 / 驱动 / 集成约束
+│   ├── API.md            C/Zig/Rust/Python 接口参考：配置 / 回调 / 发送 / 驱动 / 集成约束
 │   └── TESTING.md        构建、运行、用例清单、向量表、排错
 └── README.md
 ```
 
 ## 构建与测试
 
-三套软件实现都不依赖第三方库，共用**同一组帧向量**，跨语言编码结果逐字节一致；
+四套软件实现都不依赖第三方库，共用**同一组帧向量**，跨语言编码结果逐字节一致；
 Verilog IP 核用 `iverilog` 仿真，并把编码字节流与 C 编码器做 `diff`。
 
 ```bash
-make -C c/test run        # C（gcc / clang / zig cc 任一；无 make 见文档）
-zig test zig/fccf.zig     # Zig
-cd rust && cargo test     # Rust
-./verilog/run.sh          # Verilog：43 条断言 + C↔RTL 逐字节 diff
+make -C c/test run                    # C（gcc / clang / zig cc 任一；无 make 见文档）
+zig test zig/fccf.zig                 # Zig
+cd rust && cargo test                 # Rust
+cd python && python3 -m unittest -v test_fccf  # Python（3.9+，标准库）
+./verilog/run.sh                      # Verilog：43 条断言 + C↔RTL 逐字节 diff
 ```
 
 当前结果：
@@ -758,6 +764,7 @@ cd rust && cargo test     # Rust
 | C | `crc_test` 3 条 + `fccf_test` 141 条 | 144/144 通过 |
 | Zig | 36 条 | 36/36 通过 |
 | Rust | 34 条 + 1 doctest | 35/35 通过 |
+| Python | `test_fccf.py` 46 条 | 46/46 通过 |
 | Verilog | `tb_fccf.v` 43 条 + 7 组向量 diff | 43/43 通过，diff 一致 |
 
 无 make 时的编译命令、逐条用例清单、共用向量表、常见失败排查与 CI 配置见
@@ -771,13 +778,14 @@ cd rust && cargo test     # Rust
 - [x] 帧结构与控制位定义（v0.2：3 字节地址 + 回显位 + 无广播）
 - [x] 错误码与超时重发规则定义（v0.3）
 - [x] CRC16-Modbus 查表实现 + 单元测试
-- [x] 编码器 / 解码器（C / Zig / Rust 三套，共用帧向量）
+- [x] 编码器 / 解码器（C / Zig / Rust / Python 四套，共用帧向量）
 - [x] 从机节点逻辑：地址过滤、回显应答、去重窗口
 - [x] 接口 v0.4：按指令号绑定处理、错误按码绑定、三档发送
 - [x] 主机事务：应答配对、10 ms × 4 次重发（50 ms 预算）
 - [x] v0.4.1 抗干扰：长度预判、坏帧重同步、半帧静默超时、严格模式、重入保护、噪声统计
 - [x] v0.4.2 鲁棒性：`0x00` 定为无效控制字（`AF 00` 静默丢弃）、`resync_tries` 可关救帧、数据域 `0xAF` 语义明确
 - [x] v0.4.3 可综合 Verilog IP 核：帧编解码 + CRC + 抗干扰，43 条仿真断言，与 C 编码器逐字节一致
+- [x] v0.4.4 Python 实现（仅标准库）：46 条单元测试，与其余三套共用帧向量
 - [ ] FPGA 综合 / 时序收敛与上板联调（IP 核目前只做到 RTL 仿真）
 - [ ] 主从多节点联调，响应时间实测（目标 ≤ 3 ms，须小于 `FCCF_TIMEOUT_MS`）
 - [ ] 跨语言互发联调（C ↔ Zig ↔ Rust 对跑一条链路）
@@ -806,6 +814,7 @@ cd rust && cargo test     # Rust
   `AF 41 04 01 02 03 04 D4 1B` → `AF 41 04 01 02 03 04 1B D4`。
 - CRC 自测基准改为标准值：`5×00 → 0x0024`、`"123456789" → 0x4B37`（线上分别为 `24 00`、`37 4B`）。
 - Verilog TX 改为先发 `crc[7:0]`，RX 按 `{b, crc_lo}` 重组；43 条仿真断言与 7 组 C↔RTL 向量 diff 仍全通过。
+- 新增 **Python 实现**（`python/fccf.py`，仅标准库）：接口等价、共用同一组帧向量，46 条 `unittest` 用例全通过。
 
 ### v0.4.3（Verilog IP 核，帧格式与软件行为均不变）
 

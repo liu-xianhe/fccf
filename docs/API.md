@@ -1,13 +1,15 @@
 # FCCF API 参考
 
-对应协议 **v0.4.4**（全字段小端）、软件接口 **v0.4.2**，实现见 `c/src/fccf.h`、`zig/fccf.zig`、`rust/src/lib.rs`。
-三套软件实现语义一致，编码结果逐字节相同，可按项目语言任选其一。
+对应协议 **v0.4.4**（全字段小端）、软件接口 **v0.4.2**，实现见 `c/src/fccf.h`、`zig/fccf.zig`、
+`rust/src/lib.rs`、`python/fccf.py`。
+四套软件实现语义一致，编码结果逐字节相同，可按项目语言任选其一。
 **Verilog IP 核**（[verilog/README.md](../verilog/README.md)）只做帧编解码，不含事务层，接口是 `valid/ready` 字节流。
 
 - 帧格式、控制位、错误码定义见 [README](../README.md)
 - 构建与测试见 [TESTING.md](TESTING.md)
 - 按语言分开的接口说明：[c/README.md](../c/README.md) · [zig/README.md](../zig/README.md) ·
-  [rust/README.md](../rust/README.md) · [verilog/README.md](../verilog/README.md)
+  [rust/README.md](../rust/README.md) · [python/README.md](../python/README.md) ·
+  [verilog/README.md](../verilog/README.md)
 
 ---
 
@@ -691,37 +693,99 @@ fn main() -> Result<(), Error> {
 
 ---
 
-## 7. 三语言对照
+## 7. Python API
 
-| 能力 | C | Zig | Rust |
-| --- | --- | --- | --- |
-| 默认配置 | `fccf_config_default()` | `Config{}` 字段默认值 | `Config::new(tx, rx)` |
-| 初始化 | `fccf_init(&n, &cfg)` | `Node.init(cfg)!` | `Node::new(cfg)?` |
-| 绑定指令 | `fccf_bind_cmd` | `bindCmd` | `bind_cmd` |
-| 绑定指令+数据 | `fccf_bind_cmd_data` | `bindCmdData` | `bind_cmd_data` |
-| 绑定裸数据 | `fccf_bind_data` | `bindData` | `bind_data` |
-| 绑定应答 | `fccf_bind_reply` | `bindReply` | `bind_reply` |
-| 绑定错误 | `fccf_bind_error` | `bindError` | `bind_error` |
-| 发送指令 | `fccf_send_cmd` | `sendCmd` | `send_cmd` |
-| 发送指令+数据 | `fccf_send_cmd_data` | `sendCmdData` | `send_cmd_data` |
-| 发送数据 | `fccf_send_data` | `sendData` | `send_data` |
-| 上下文传递 | `void *user` | `?*anyopaque` | 闭包捕获 |
-| 绑定表容量 | `FCCF_CMD_SLOTS` / `FCCF_ERR_SLOTS` | `cmd_slots` / `err_slots` | 无上限（`Vec`） |
-| 喂字节 | `fccf_feed` | `feed` / `feedByte` | `feed` / `feed_byte` |
-| 周期驱动 | `fccf_poll` | `poll` | `poll` |
-| 事务状态 | `fccf_busy` / `fccf_abort` | `busy` / `abort` | `busy` / `abort` |
-| CRC 计算 | `ModBusCRC16` | `crc16` | `crc16` |
-| 帧长预判 | `fccf_frame_len` | `frameLen` | `frame_len` |
-| 抗干扰统计 | `fccf_stats_get` | `stats` | `stats` |
-| 严格模式字段 | `require_crc` | `require_crc` | `require_crc` |
-| 半帧超时字段 | `frame_idle_ms` | `frame_idle` | `frame_idle_ms` |
-| 救帧次数字段 | `resync_tries` | `resync_tries` | `resync_tries` |
+实现：`python/fccf.py`（Python 3.9+，仅标准库）。简明版见 [python/README.md](../python/README.md)。
+
+### 7.1 配置与类型
+
+`Config` 字段默认值：`addr=0`、`dst=0`、`crc=True`、`echo=True`、`require_crc=False`、
+`timeout_ms=10`、`retry_budget_ms=50`、`frame_idle_ms=100`、`resync_tries=4`、
+`tx_cap=64`、`rx_cap=64`、`dup_cap=64`、`write=None`。
+
+与 C/Zig 的差别：**收发缓冲由 Node 按容量自行分配**（`tx_cap` / `rx_cap` 最小 6 / 4，
+`dup_cap=0` 关闭去重），`write` 收到的是 `bytes` 副本。配置非法时构造器抛 `FccfError`，
+其 `.status` 为 `Status.BAD_ARG`；运行时发送错误仍返回 `Status` 枚举。
+
+| 类型 | 字段 |
+| --- | --- |
+| `Frame` | `src`、`dst`、`cmd`、`echo: bool`、`data: bytes` |
+| `Response` | `code: int`（协议错误码）、`data: bytes` |
+| `Stats` | `frames`、`bad`、`drop`、`resync` |
+
+### 7.2 `Node`
+
+| 方法 | 说明 |
+| --- | --- |
+| `Node(cfg)` | 校验配置并分配缓冲；非法抛 `FccfError` |
+| `bind_cmd(cmd, fn) -> Status` | `fn(frame, resp)`；该指令无数据时触发 |
+| `bind_cmd_data(cmd, fn) -> Status` | `fn(frame, resp)`；该指令带数据时触发 |
+| `bind_data(fn) -> Status` | `fn(frame)`；裸数据帧 |
+| `bind_reply(fn) -> Status` | `fn(frame)`；在途事务应答到达 |
+| `bind_error(code, fn) -> Status` | `fn(code)`；`ERR_ANY` 兜底 |
+| `send_cmd(dst, cmd) -> Status` | 只发指令，`cmd=0` 返回 `BAD_ARG` |
+| `send_data(dst, data) -> Status` | 裸数据帧，无指令字段 |
+| `send_cmd_data(dst, cmd, data) -> Status` | 指令 + 数据，`cmd=0` 等价于 `send_data` |
+| `feed(data) -> int` | 返回完成帧数（含坏帧里救出来的帧）；回调里重入返回 0 |
+| `poll(now_ms) -> None` | 驱动重发 / 超时 / 半帧静默丢弃；回调里重入被忽略 |
+| `busy() -> bool` / `abort() -> None` | 事务状态 / 放弃事务 |
+| `stats() -> Stats` | 抗干扰统计快照 |
+
+`Status`：`OK=0`、`BAD_ARG=-1`、`NO_SPACE=-2`、`TX_BUSY=-3`、`NO_WRITE=-4`。
+上下文由闭包捕获（与 Rust 一致），不需要 `user` 指针；同号重复绑定覆盖；绑定表用 `dict`，无槽位上限。
+
+顶层函数：`crc16(data) -> int` 返回标准 CRC 寄存器值（线上小端写出）；
+`frame_len(data) -> int` 按前缀推算整帧长度，信息不足 / 非法返回 `-1`。
+
+### 7.3 示例
+
+```python
+from fccf import Config, Node, ERR_NONE
+
+sent = []
+node = Node(Config(crc=False, write=sent.append))
+
+def on_ping(frame, resp):
+    resp.code = ERR_NONE      # 库负责组应答帧
+
+node.bind_cmd(5, on_ping)
+node.feed(bytes.fromhex("AF 24 05"))
+assert sent[0].hex(" ").upper() == "AF 25 05 01 00"
+```
 
 ---
 
-## 8. 典型用法配方
+## 8. 四语言对照
 
-### 8.1 主机请求 → 收应答
+| 能力 | C | Zig | Rust | Python |
+| --- | --- | --- | --- | --- |
+| 默认配置 | `fccf_config_default()` | `Config{}` 字段默认值 | `Config::new(tx, rx)` | `Config()` 字段默认值 |
+| 初始化 | `fccf_init(&n, &cfg)` | `Node.init(cfg)!` | `Node::new(cfg)?` | `Node(cfg)` |
+| 绑定指令 | `fccf_bind_cmd` | `bindCmd` | `bind_cmd` | `bind_cmd` |
+| 绑定指令+数据 | `fccf_bind_cmd_data` | `bindCmdData` | `bind_cmd_data` | `bind_cmd_data` |
+| 绑定裸数据 | `fccf_bind_data` | `bindData` | `bind_data` | `bind_data` |
+| 绑定应答 | `fccf_bind_reply` | `bindReply` | `bind_reply` | `bind_reply` |
+| 绑定错误 | `fccf_bind_error` | `bindError` | `bind_error` | `bind_error` |
+| 发送指令 | `fccf_send_cmd` | `sendCmd` | `send_cmd` | `send_cmd` |
+| 发送指令+数据 | `fccf_send_cmd_data` | `sendCmdData` | `send_cmd_data` | `send_cmd_data` |
+| 发送数据 | `fccf_send_data` | `sendData` | `send_data` | `send_data` |
+| 上下文传递 | `void *user` | `?*anyopaque` | 闭包捕获 | 闭包捕获 |
+| 绑定表容量 | `FCCF_CMD_SLOTS` / `FCCF_ERR_SLOTS` | `cmd_slots` / `err_slots` | 无上限（`Vec`） | 无上限（`dict`） |
+| 喂字节 | `fccf_feed` | `feed` / `feedByte` | `feed` / `feed_byte` | `feed` |
+| 周期驱动 | `fccf_poll` | `poll` | `poll` | `poll` |
+| 事务状态 | `fccf_busy` / `fccf_abort` | `busy` / `abort` | `busy` / `abort` | `busy` / `abort` |
+| CRC 计算 | `ModBusCRC16` | `crc16` | `crc16` | `crc16` |
+| 帧长预判 | `fccf_frame_len` | `frameLen` | `frame_len` | `frame_len` |
+| 抗干扰统计 | `fccf_stats_get` | `stats` | `stats` | `stats` |
+| 严格模式字段 | `require_crc` | `require_crc` | `require_crc` | `require_crc` |
+| 半帧超时字段 | `frame_idle_ms` | `frame_idle` | `frame_idle_ms` | `frame_idle_ms` |
+| 救帧次数字段 | `resync_tries` | `resync_tries` | `resync_tries` | `resync_tries` |
+
+---
+
+## 9. 典型用法配方
+
+### 9.1 主机请求 → 收应答
 
 ```c
 if (!fccf_busy(&node))
@@ -732,17 +796,17 @@ if (!fccf_busy(&node))
 不带参数时用 `fccf_send_cmd(&node, target, cmd)`。
 重发是自动的：`poll` 每 10 ms 重新发一次原帧，共 5 次，之后上报 `0x05`。
 
-### 8.2 从机应答
+### 9.2 从机应答
 
 在指令回调里填 `resp` 即可，库会按请求的 `echo` 位决定回显应答还是 `"OK"`/`"ER"`。
 未绑定的指令号自动回 `0x01`。
 
-### 8.3 多节点轮询
+### 9.3 多节点轮询
 
 一个主机依次对每个地址调用 `send_cmd`，等 `on_reply` 或超时回调后再发下一个。
 不要并发——单工事务模型，第二次发送会返回 `FCCF_TX_BUSY`。
 
-### 8.4 只发一次（关闭重发）
+### 9.4 只发一次（关闭重发）
 
 ```c
 cfg.timeout_ms      = 20;
@@ -752,17 +816,17 @@ cfg.retry_budget_ms = 20;   /* 预算 = 单轮超时 → 到点直接判超时, 
 `poll` 先判单轮超时、再判预算，两者相等时不会重发，直接上报 `0x05`。
 要做到**流水线**则不能靠这个开关，得走应用层 FIFO + 指令号配对。
 
-### 8.5 只在必要时启用去重
+### 9.5 只在必要时启用去重
 
 不给 `dup_buf` 就不去重：重发会让非幂等指令执行多次。
 给了 `dup_buf` 后，60 ms 内逐字节相同的请求只执行一次、直接回缓存应答。
 
-### 8.6 自定义错误码
+### 9.6 自定义错误码
 
 `resp->code` 直接用协议码（`FCCF_ERR_*`）。应用私有原因用 `0x30~0x6F` 区间，
 未知码对端会按 `0x7F` 处理但原样上报。要单独处理某个私有码，`fccf_bind_error(0x30, …)` 即可。
 
-### 8.7 抗干扰调参（总线不干净时）
+### 9.7 抗干扰调参（总线不干净时）
 
 ```c
 cfg.crc         = true;   /* 底线：没有 CRC 就没有抗干扰 */
@@ -784,7 +848,7 @@ cfg.resync_tries  = 4;    /* 坏帧里找 0xAF 救帧; 设为 0 则坏帧直接�
 
 ---
 
-## 9. 集成检查清单
+## 10. 集成检查清单
 
 - [ ] `poll` 周期 ≤ `timeout_ms / 2`（默认 5 ms 以内，建议 1 ms）
 - [ ] `now_ms` 单调递增；回绕安全（无符号差值）

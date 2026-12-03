@@ -1,7 +1,7 @@
 # 构建与测试
 
-三套软件实现（C / Zig / Rust）都不依赖第三方库，共用**同一组帧向量**，
-保证同一份输入在三种语言里编码出逐字节相同的帧；Verilog IP 核额外把编码字节流与 C 编码器做 `diff`。
+四套软件实现（C / Zig / Rust / Python）都不依赖第三方库，共用**同一组帧向量**，
+保证同一份输入在四种语言里编码出逐字节相同的帧；Verilog IP 核额外把编码字节流与 C 编码器做 `diff`。
 
 > 下表中的路径均相对仓库根目录。
 
@@ -10,6 +10,7 @@
 | C | `c/src/fccf.c`、`c/src/crc.c` | `crc_test` 3 条 + `fccf_test` 141 条 | 144/144 通过 |
 | Zig | `zig/fccf.zig` | 36 个 `test` 块 | 36/36 通过 |
 | Rust | `rust/src/lib.rs` | 34 个 `#[test]` + 1 doctest | 35/35 通过 |
+| Python | `python/fccf.py` | `python/test_fccf.py` 46 条 | 46/46 通过 |
 | Verilog | `verilog/rtl/*.v` | `tb_fccf.v` 43 条断言 + 7 组 C↔RTL 向量 diff | 43/43 通过，diff 一致 |
 
 ---
@@ -22,6 +23,7 @@
 | make | 可选 | 没有 make 就直接调编译器（见下） |
 | Zig | 0.13 及以上 | 仅跑 Zig 实现时需要 |
 | Rust | 1.70 及以上 | `cargo test`；无外部依赖，可离线 |
+| Python | 3.9 及以上 | 仅跑 Python 实现时需要，无第三方依赖 |
 | Icarus Verilog | 支持 `-g2012` | `iverilog` + `vvp`，跑 RTL 仿真 |
 | zig cc | 同 C | 交叉验证时编译 `tb/gen_vectors.c`（本机无 gcc） |
 
@@ -94,7 +96,18 @@ test result: ok. 11 passed; 0 failed
 test result: ok. 1 passed; 0 failed
 ```
 
-### 2.4 Verilog
+### 2.4 Python
+
+```bash
+cd python
+python3 -m unittest -v test_fccf
+```
+
+46 条用例全部通过（`Ran 46 tests ... OK`）。用例覆盖 CRC 标准值、帧长预判、
+7 组共用向量、绑定/退路、错误码兜底、重发超时、去重窗口、`AF 00` 静默、
+数据域含 `AF`、严格模式、坏帧救帧、4 KB 噪声、半帧静默超时、统计快照与 32 位时间戳回绕。
+
+### 2.5 Verilog
 
 ```bash
 ./verilog/run.sh            # 编译 + 仿真 + C↔RTL 逐字节 diff
@@ -212,7 +225,17 @@ OK: C and RTL byte streams are identical
 `af_in_payload_does_not_split_frame`、`resync_disabled_has_no_salvage`、
 `crc_tail_not_fitting_invalidates_frame`
 
-### 3.5 Verilog（`verilog/tb/tb_fccf.v`，43 条）
+### 3.5 Python（`python/test_fccf.py`，46 条）
+
+| 组 | 用例数 | 覆盖 |
+| --- | --- | --- |
+| CRC / 帧长 | 5 | `crc16` 标准值、7 组帧长向量、信息不足 / 4 字节全 `FF` |
+| 编码 / 解码 | 11 | 7 组共用向量逐字节比对、CRC 对错、缓冲不足 |
+| 绑定与分发 | 11 | 指令 / 指令+数据 / 裸数据 / 应答 / 错误绑定、退路、覆盖、地址过滤、去重 |
+| 事务 | 6 | 10 ms × 5 次重发、50 ms 超时、abort、`TX_BUSY` / `NO_WRITE`、32 位回绕 |
+| 抗干扰 | 13 | `AF 00`、数据含 `AF`、严格模式、救帧、超长声明、4 KB 噪声、半帧超时、重入、统计、CRC 无处安放 |
+
+### 3.6 Verilog（`verilog/tb/tb_fccf.v`，43 条）
 
 | 组 | 断言数 | 覆盖 |
 | --- | --- | --- |
@@ -228,7 +251,7 @@ OK: C and RTL byte streams are identical
 
 ## 4. 共用帧向量
 
-三套软件实现与 Verilog 编码器的断言都引用下表，改动协议时必须四处同步。
+四套软件实现与 Verilog 编码器的断言都引用下表，改动协议时必须五处同步。
 
 | 场景 | 字节 | 备注 |
 | --- | --- | --- |
@@ -258,7 +281,7 @@ CRC 基准：
 
 ## 5. 断言宏
 
-`c/test/test.h` 提供两个宏，三套 C 测试共用：
+`c/test/test.h` 提供两个宏，C 测试共用：
 
 ```c
 TEST(expr);        /* 打印 [ok]/[no] 并计数 */
@@ -291,7 +314,7 @@ TEST(cmd_cnt == 1);
 
 `setup(addr, dst, crc, echo, dedup)` 会重新初始化实例，用例之间互不影响。
 
-新增向量后同步更新 Zig / Rust 测试，保持三套一致。
+新增向量后同步更新 Zig / Rust / Python 测试，保持四套一致。
 
 ### 6.1 抗干扰用例怎么写
 
