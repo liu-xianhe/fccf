@@ -107,18 +107,20 @@ int main(void)
     /* ---- ADDR 关闭 ---- */
 #if !FCCF_FEAT_ADDR
     setup(&n, 0);
-    expect_unsupported(&n, "AF 55 00 90 A5 00 05");
+    /* 地址宽度在协议控制 bit4:3 */
+    expect_unsupported(&n, "AF 55 08 10 A5 05");
     clear();
-    TEST(fccf_send(&n, 0xA5, 0x00, 0x90, 5, 0, NULL, 0) == FCCF_OK);
-    TEST(out_cnt == 1 && (out[3] & FCCF_CMD_ADDR_MASK) == 0);
+    TEST(fccf_send(&n, 0xA5, FCCF_PROTO_ADDR_MASK, 0x10, 5, NULL, 0) == FCCF_OK);
+    TEST(out_cnt == 1 && (out[2] & FCCF_PROTO_ADDR_MASK) == 0);
 #endif
 
     /* ---- SRC 关闭 ---- */
 #if !FCCF_FEAT_SRC
     setup(&n, 1);
-    expect_unsupported(&n, "AF 55 80 10 05");
+    expect_unsupported(&n, "AF 55 88 10 A5 05");
     clear();
-    TEST(fccf_send(&n, 0xA5, 0x80, 0x10, 5, 0, NULL, 0) == FCCF_OK);
+    TEST(fccf_send(&n, 0xA5, (uint8_t)(FCCF_PROTO_M_S | FCCF_PROTO_ADDR_MASK), 0x10,
+                   5, NULL, 0) == FCCF_OK);
     TEST(out_cnt == 1 && (out[2] & FCCF_PROTO_M_S) == 0);
 #endif
 
@@ -127,7 +129,7 @@ int main(void)
     setup(&n, 0);
     expect_unsupported(&n, "AF 55 20 10 34 12 05");
     clear();
-    TEST(fccf_send(&n, 0, 0x20, 0x10, 5, 0x1234, NULL, 0) == FCCF_OK);
+    TEST(fccf_send(&n, 0, 0x20, 0x10, 5, NULL, 0) == FCCF_OK);
     TEST(out_cnt == 1 && (out[2] & FCCF_PROTO_ECHO) == 0);
     TEST(out[4] == 5); /* 回传字段被降级掉，第 4 字节就是 user */
 #endif
@@ -137,7 +139,7 @@ int main(void)
     setup(&n, 0);
     expect_unsupported(&n, "AF 55 40 14 05 01 00 00 00");
     clear();
-    TEST(fccf_send(&n, 0, 0x40, 0x14, 5, 0, one, 1) == FCCF_OK);
+    TEST(fccf_send(&n, 0, 0x40, 0x14, 5, one, 1) == FCCF_OK);
     TEST(out_cnt == 1 && (out[2] & FCCF_PROTO_CRC) == 0);
 #endif
 
@@ -146,7 +148,7 @@ int main(void)
     setup(&n, 0);
     expect_unsupported(&n, "AF 55 40 3C 05 00 00 00 01 00 00 00 5A");
     clear();
-    TEST(fccf_send(&n, 0, 0x40, 0x3C, 5, 0, one, 1) == FCCF_OK);
+    TEST(fccf_send(&n, 0, 0x40, 0x3C, 5, one, 1) == FCCF_OK);
     TEST(out_cnt == 1 && (out[2] & FCCF_PROTO_CRC) == 0);
 #endif
 
@@ -155,7 +157,7 @@ int main(void)
     setup(&n, 0);
     expect_unsupported(&n, "AF 55 00 1C 05 00 00 00 01 00 00 00 5A");
     clear();
-    TEST(fccf_send(&n, 0, 0x00, 0x1C, 5, 0, big, sizeof(big)) == FCCF_DISABLED);
+    TEST(fccf_send(&n, 0, 0x00, 0x1C, 5, big, sizeof(big)) == FCCF_DISABLED);
 #endif
 
     /* ---- 两种 CRC 都关 ---- */
@@ -165,7 +167,7 @@ int main(void)
     TEST(fccf_feed(&n, (const uint8_t *)"\xAF\x55\x00\x10\x05", 5) == 1);
     TEST(err_cnt == 0);
     clear();
-    TEST(fccf_send(&n, 0, 0x40, 0x10, 5, 0, NULL, 0) == FCCF_OK);
+    TEST(fccf_send(&n, 0, 0x40, 0x10, 5, NULL, 0) == FCCF_OK);
     TEST(out_cnt == 1 && (out[2] & FCCF_PROTO_CRC) == 0);
 #endif
 

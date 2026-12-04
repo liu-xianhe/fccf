@@ -7,14 +7,18 @@
 
 | 实现 | 源文件 | 用例 | 当前结果 |
 | --- | --- | --- | --- |
-| C | `c/src/fccf.c`、`c/src/crc.c` | `crc_test` 6 + `fccf_test` 185 + `trim_test` 多组合 | 191/191 通过 + 裁剪组合全通过 |
-| Zig | `zig/fccf.zig` | 19 个 `test` 块 | 19/19 通过 |
-| Rust | `rust/src/lib.rs` | 19 个 `#[test]` | 19/19 通过（各 feature 组合另测） |
+| C | `c/src/fccf.c`、`c/src/crc.c` | `crc_test` 6 + `fccf_test` **217** + `trim_test` 7 组组合 + `role_test`（17 + 21） | **261/261 通过** + 裁剪组合全通过（**已迁移 v0.11**） |
+| Zig | `zig/fccf.zig` | 28 个 `test` 块 | **28/28 通过** + 4 组 feature 裁剪编译（**已迁移 v0.11**） |
+| Rust | `rust/src/lib.rs` | 30 个 `#[test]` | **30/30 通过** + 各 feature 组合（**已迁移 v0.11**） |
 | Python | `python/fccf.py` | `python/test_fccf.py` 47 条 | 47/47 通过（仍为 v0.5 协议） |
 | Verilog | `verilog/rtl/*.v` | `tb_fccf.v` 49 + `tb_trim.v` 12 条断言 + 8 组 diff | 61/61 通过，diff 一致（仍为 v0.5） |
 
-> **注意**：上表数字为当前实测；第 4 节起的详细用例清单仍是 v0.3「指令模型」的旧描述，
-> 与 v0.10 的 `cmd_ctrl` 单键绑定、`user` 不参与匹配不一致，待整体重写。
+> **版本状态（v0.11）**：**C / Zig / Rust 均已迁移**（`err` / `rw` 进 `cmd_ctrl`、`addr_size` 进 `proto_ctrl`、
+> 读模式长度字段声明读取大小、`role` 决定读帧方向、重传 10 ms × 5 = 50 ms）：C 261 条断言（`crc` 6 + `fccf` 217 + `role` 38）、
+> Zig 28 条、Rust 30 条全通过。**Python / Verilog 仍是 v0.5**，其线上格式与这三者不兼容。
+>
+> **注意**：第 4.1–4.3 与 4.5–4.6 节的详细用例清单仍是 v0.3 / v0.5「指令模型」的旧描述，
+> 与 v0.11 的 `cmd_ctrl` 单键绑定、`user` 不参与匹配不一致，待整体重写（第 4.4 节 Rust 已同步）。
 > 权威用例说明见 [../README.md](../README.md) 与各语言 README。
 
 ---
@@ -41,6 +45,7 @@
 # 方式一: make（推荐）
 make -C c/test            # 编译
 make -C c/test run        # 编译并依次运行
+make -C c/test roles      # 角色拆分：只从机 / 只主机 各编一次并运行
 
 # 方式二: 直接调编译器（无 make 时）
 cd c/test
@@ -48,6 +53,12 @@ cc -std=c99 -Wall -Wextra -I../src crc_test.c ../src/crc.c -o crc_test
 cc -std=c99 -Wall -Wextra -I../src fccf_test.c ../src/fccf.c ../src/crc.c -o fccf_test
 ./crc_test
 ./fccf_test
+
+# 角色裁剪专项：同一份 role_test.c 换 -D 编两次
+cc -std=c99 -Wall -Wextra -I../src -DFCCF_FEAT_MASTER=0 role_test.c ../src/fccf.c ../src/crc.c -o role_slave
+cc -std=c99 -Wall -Wextra -I../src -DFCCF_FEAT_SLAVE=0  role_test.c ../src/fccf.c ../src/crc.c -o role_master
+./role_slave
+./role_master
 
 # 功能裁剪专项：用 -D 覆盖开关，多组合编译运行
 cc -std=c99 -Wall -Wextra -DFCCF_FEAT_ADDR=0 -I../src trim_test.c ../src/fccf.c ../src/crc.c -o trim_test
@@ -95,18 +106,19 @@ All 12 tests passed.
 ```bash
 cd rust
 cargo test
-cargo test --offline      # 无网络时
+cargo test --offline                        # 无网络时
+cargo test --no-default-features            # 只留 3 条与裁剪无关的用例
+cargo clippy --all-targets                  # 零警告
+cargo fmt --check                           # 无差异
 ```
 
-输出包含单元测试与 doctest 两部分：
+输出：
 
 ```
-running 11 tests
-test tests::encode_point_to_point_echo ... ok
+running 30 tests
+test tests::crc_and_encode ... ok
 ...
-test result: ok. 11 passed; 0 failed
-   Doc-tests fccf
-test result: ok. 1 passed; 0 failed
+test result: ok. 30 passed; 0 failed
 ```
 
 ### 2.4 Python
@@ -155,8 +167,9 @@ C / Zig / Rust / Verilog 各自验证"关闭功能 → 收到控制位报 `FCCF_
 | 语言 | 开关入口 | 裁剪测试 |
 | --- | --- | --- |
 | C | `-DFCCF_FEAT_*=0` | `c/test/trim_test.c`，多组合编译运行（ADDR / SRC / ECHO / CRC16 / CRC32 / LONG / 全关） |
+| C | `-DFCCF_FEAT_MASTER=0` / `FCCF_FEAT_SLAVE=0` | `c/test/role_test.c`，只从机 17 条 / 只主机 21 条 |
 | Zig | `fccf.zig` 顶部 `pub const feat_*` | 修改常量后 `zig test zig/fccf.zig` |
-| Rust | Cargo features | `cargo test --no-default-features --features ... trimming_unsupported` |
+| Rust | Cargo features | `cargo test --no-default-features --features feat-crc16,feat-long`（`*_unsupported_when_trimmed` 用例生效） |
 | Verilog | module parameter | `verilog/tb/tb_trim.v` 12 条断言，已纳入 `run.sh` |
 
 C 单组合示例：
@@ -167,11 +180,25 @@ cc -std=c99 -Wall -Wextra -DFCCF_FEAT_ADDR=0 -I../src trim_test.c ../src/fccf.c 
 ./trim_test        # 关闭 ADDR：收到 addr_en 帧报 0x12，发送不生成地址段
 ```
 
+C 角色裁剪示例：
+
+```bash
+cd c/test
+cc -std=c99 -Wall -Wextra -I../src -DFCCF_FEAT_MASTER=0 role_test.c ../src/fccf.c ../src/crc.c -o role_slave
+./role_slave       # 只剩 bind：收请求、回数据、重发去重、未知命令回错误帧
+cc -std=c99 -Wall -Wextra -I../src -DFCCF_FEAT_SLAVE=0 role_test.c ../src/fccf.c ../src/crc.c -o role_master
+./role_master      # 只剩 request/abort：事务配对、超时重传
+```
+
 Rust 组合示例：
 
 ```bash
 cd rust
-cargo test --offline --no-default-features --features feat-crc16,feat-long trimming_unsupported
+cargo test --offline --no-default-features --features feat-crc16,feat-long
+# 全部特性关闭：只剩 3 条与裁剪无关的用例
+cargo test --offline --no-default-features
+# 只开回传：20 条
+cargo test --offline --no-default-features --features feat-echo
 ```
 
 ## 4. 用例清单
@@ -258,20 +285,47 @@ cargo test --offline --no-default-features --features feat-crc16,feat-long trimm
 `frameLen: 与编码器输出一致` 把编码器实际输出的每个前缀都喂给 `frameLen`：返回非 `null` 时必须等于
 完整帧长，保证「预判长度」和「编码长度」不会各算一套。
 
-### 4.4 Rust（36 条 + 1 doctest）
+### 4.4 Rust（30 条）
 
-`encode_point_to_point_echo`、`encode_with_address`、`encode_cmd_with_crc_and_data`、
-`encode_data_frame`、`decode_crc_ok_and_bad`、`slave_echo_reply`、`unbound_cmd_replies_unknown`、
-`cmd_data_binding`、`cmd_table_fallback`、`per_binding_capture`、`data_binding_without_cmd`、
-`error_by_code_and_fallback`、`slave_legacy_error_reply`、`address_filter_silent`、
-`reply_pairing`、`retry_then_timeout`、`dedup_window`、`two_frames_in_one_feed`、
-`frame_len_vectors`、`frame_len_rejects_incomplete_or_bad`、`frame_len_before_data_arrives`、
-`frame_len_matches_encoder`、`strict_mode_rejects_frames_without_crc`、
-`resync_rescues_frame_inside_bad_frame`、`oversized_length_does_not_swallow_next_frame`、
-`noise_4kb_no_false_start`、`half_frame_dropped_after_idle`、`noise_reports_single_frame_error`、
-`init_rejects_tiny_buffers`、`empty_ctrl_is_silent`、`empty_ctrl_is_silent_in_strict_mode`、
-`af_in_payload_does_not_split_frame`、`resync_disabled_has_no_salvage`、
-`crc_tail_not_fitting_invalidates_frame`
+单文件 `mod tests`，用 `thread_local!` 观测点把「业务侧看到的」与「raw 钩子看到的」分开记：
+
+| 组 | 用例 | 覆盖点 |
+| --- | --- | --- |
+| 编码 | `crc_and_encode` | CRC16 / CRC32 标准向量；点对点、双地址、带 CRC、最小帧逐字节；写方向 `len != data.len` 与读请求带数据被拒 |
+| 解码 | `header_and_bad_frame` | 帧头错 / 帧头后续字节错 → `bad` 计数 |
+| 回传值 | `echo_is_allocated_from_zero` | 从 0 自增、不带 echo 不消耗序号、`0xFFFE → 0xFFFF → 0x0000` 回绕 |
+| 绑定键 | `command_key_ignores_user` | 任意 `user` 同命中；回传值原样回填 |
+| 绑定键 | `read_and_write_are_distinct_commands` | `rw` 参与身份，`0x10` / `0x50` 两条命令 |
+| 错误帧 | `unbound_command_yields_error_frame` | 未绑定 → `cmd_ctrl=0xA0`、错误码 1、协议控制不变 |
+| 应答 | `handler_code_and_echo_reply` | 返回错误码 → 错误帧；返回数据 → 成功帧且 `user` 沿用请求 |
+| 应答 | `reply_cannot_change_command_width` | 回 2 字节但请求无长度域 → `LENGTH` |
+| 读模式 | `read_request_ends_at_len_field` | 从机侧无数据域，长度字段只是声明 |
+| 读模式 | `read_over_declared_size_is_param` | 超出声明大小 → `PARAM`，错误帧继承 `rw` |
+| 读模式 | `read_probe_without_len_field` | 无长度字段探活，读回零字节 |
+| 读模式 | `no_stale_len_field` | 无长度字段的帧不残留上一帧的声明值 |
+| 事务 | `master_read_transaction` | 请求只声明大小；应答按 `Role::Master` 解析出数据 |
+| 角色 | `slave_view_of_read_frame_has_no_data` | 同一前缀在从机侧止于长度字段 |
+| 事务 | `request_success_and_error` | 应答 / 错误帧分别进应答回调与错误回调 |
+| 事务 | `request_requires_echo_and_matches_by_echo` | 无 echo 位 → `BadArg`；回传值不符不回调、事务仍在 |
+| 事务 | `retry_window_and_abort` | 10 ms 窗口重发一次；直连可并行登记；`abort` 清空 |
+| 事务 | `retry_times_out_after_five_tries` | 首发 + 4 次重传，t=50 抛 `TIMEOUT` |
+| 帧长 | `frame_len_and_embedded_header` | 各档长度、读请求 / 读应答方向差异、数据里的 `AF 55` |
+| 严格模式 | `strict_mode_rejects_frame_without_crc` | `require_crc` 下无 CRC 帧不进业务 |
+| 地址 | `slave_address_filter` | 错地址静默丢弃、正确地址应答回填自身 |
+| 地址 | `addr_zero_drops_addressed_frames` | `addr=0` 丢弃带地址帧 |
+| 地址 | `host_claims_addressed_reply_and_error` | 主机按回传值认领应答与错误帧 |
+| 地址 | `dual_address_request_and_reply` | 双地址收发：目标 = 请求源、源 = 自身 |
+| 地址 | `addressed_error_frame_uses_two_byte_user` | 错误帧固定 2 字节 user |
+| 地址 | `m_s_requires_addr_and_local_source` | `m_s=1` 必须有 `addr_size` 与本机源地址 |
+| 事务 | `bus_is_serial_exchange_is_parallel` | 单地址总线串行、双地址交换可并行 |
+| 事务 | `tx_slots_are_recycled` | 事务表满 `NoSpace`，`abort` 后可回收 |
+| 去重 | `duplicate_request_replays_cached_reply` | 窗口内直接回放缓存应答，不重复进业务 |
+| 分层 | `raw_hook_sees_protocol_business_sees_data` | raw 钩子看得到地址 / 回传值 / 控制字节，业务只收 `user` + 数据 |
+| 裁剪 | `echo_frame_unsupported_when_trimmed` | `feat-echo` 关闭 → `unsupported` 计数 |
+| 裁剪 | `crc16_frame_unsupported_when_trimmed` | `feat-crc16` 关闭 → `unsupported` 计数 |
+
+后两条带 `#[cfg(not(feature = ...))]`，默认特性下不参与运行；带 `#[cfg(feature = ...)]` 的用例
+在对应 feature 关闭时同样被过滤，所以 `--no-default-features` 只跑 3 条。
 
 ### 4.5 Python（`python/test_fccf.py`，47 条）
 

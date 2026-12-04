@@ -1,8 +1,8 @@
 [package]
 name = "fccf"
-version = "0.9.0"
+version = "0.11.0"
 edition = "2021"
-description = "FCCF v0.9 轻量级串行帧协议（AF 55 双控制字节，(cmd_ctrl,user) 命令空间，单/双地址模式）"
+description = "FCCF v0.11 轻量级串行帧协议（AF 55 双控制字节，协议控制全程不变，cmd_ctrl 承载 err/rw，单/双地址模式）"
 license = "MIT"
 
 [lib]

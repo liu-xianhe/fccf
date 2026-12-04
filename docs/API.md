@@ -1,9 +1,23 @@
 # FCCF API 参考
 
-对应协议 **v0.5**（2 字节地址 + 条件 CRC32 + 全字段小端）、软件接口 **v0.6**（含编译期功能裁剪），实现见 `c/src/fccf.h`、`zig/fccf.zig`、
-`rust/src/lib.rs`、`python/fccf.py`。
-四套软件实现语义一致，编码结果逐字节相同，可按项目语言任选其一。
+> **版本状态**：**C / Zig / Rust 三套实现已迁移到 v0.11**
+> （`cmd_ctrl` 携带 `err` / `rw`、`proto_ctrl` 携带 `addr_size` 且全程不变、读模式长度字段声明读取大小、
+> `role` 决定读帧方向、重传 10 ms × 5 = 50 ms），接口分别以
+> [../c/README.md](../c/README.md)、[../zig/README.md](../zig/README.md)、[../rust/README.md](../rust/README.md) 为准；
+> **Python / Verilog 仍为 v0.5**。
+>
+> 本文第 5 / 6 节（Zig / Rust）已按 v0.11 重写；**第 4 节（C）与第 7 节（Python）仍是 v0.5 旧签名**，
+> 只作对照，不要照抄。
+
+协议 v0.11 的完整定义见 [README](../README.md)。三套 v0.11 实现的线上格式逐字节相同；
+Python / Verilog 仍是 v0.5，与它们**不可互通**。
 **Verilog IP 核**（[verilog/README.md](../verilog/README.md)）只做帧编解码，不含事务层，接口是 `valid/ready` 字节流。
+
+> C 的 v0.11 接口已按角色拆成三个头文件：`fccf.h`（公共：配置 / 帧 / 初始化 / 喂字节 / 错误通道）、
+> `fccf_master.h`（主机：`fccf_send` / `fccf_request` / `fccf_abort` / `fccf_busy`）、
+> `fccf_slave.h`（设备端：`fccf_bind`）。`fccf.h` 按 `FCCF_FEAT_MASTER` / `FCCF_FEAT_SLAVE` 自动引入。
+> 主机侧 `echo_value` 已从参数里移除，由库从 0 自增分配、应答原样回填，`fccf_abort_req` 随之取消。
+> 下面第 4 节的 C 签名是 v0.5 旧接口，**不要照抄**，以 [../c/README.md](../c/README.md) 为准。
 
 - 帧格式、控制位、错误码定义见 [README](../README.md)
 - 构建与测试见 [TESTING.md](TESTING.md)
@@ -58,19 +72,22 @@
 
 | 概念 | C 字段 | Zig 字段 | Rust 字段 | 默认 | 说明 |
 | --- | --- | --- | --- | --- | --- |
-| 本机地址 | `addr` | `addr` | `addr` | `0` | `1..0xFFFE`；`0` = 不启用地址 |
+| 本机地址 | `addr` | `addr` | `addr` | `0` | `1..0xFFFFFFFE`；`0` = 不启用地址 |
 | 默认对端 | `dst` | `dst` | `dst` | `0` | 发送时 `dst` 传 0 则用此值 |
-| 校验开关 | `crc` | `crc` | `crc` | `true` | 带校验；`len_size=4` 用 CRC32，否则 CRC16 |
-| 回显开关 | `echo` | `echo` | `echo` | `true` | 请求是否要求指令回显 |
-| 严格模式 | `require_crc` | `require_crc` | `require_crc` | `false` | 只接受带 CRC 的帧；`crc = false` 时强制关闭 |
+| 角色 | `role` | `role` | `role` | `BOTH` | 读帧方向：`MASTER` 按应答解析，其余按请求 |
+| 严格模式 | `require_crc` | `requireCrc` | `require_crc` | `false` | 只接受带 CRC 的帧；CRC 全裁剪时强制关闭 |
 | 单轮超时 | `timeout_ms` | `timeout` | `timeout_ms` | 10 | 单位 ms，`0` 取默认 |
-| 事务预算 | `retry_budget_ms` | `retry_budget` | `retry_budget_ms` | 50 | 单位 ms，`0` 取默认 |
-| 半帧静默超时 | `frame_idle_ms` | `frame_idle` | `frame_idle_ms` | 100 | 单位 ms，`0` = 关闭 |
-| 救帧次数 | `resync_tries` | `resync_tries` | `resync_tries` | 4 | 坏帧内最多重同步几次，`0` = 关闭救帧 |
-| 发送缓冲 | `tx_buf` / `tx_cap` | `tx_buf`（切片） | `tx_buf`（切片） | 必填 | 同时用作重发副本，≥ `FCCF_TX_MIN` |
-| 接收缓冲 | `rx_buf` / `rx_cap` | `rx_buf` | `rx_buf` | 必填 | 需容纳最长一帧，≥ `FCCF_RX_MIN` |
-| 去重缓冲 | `dup_buf` / `dup_cap` | `dup_buf` | `dup_buf` | 可选 | 不传（或只配一半）则不去重 |
+| 事务预算 | `retry_budget_ms` | `retryBudget` | `retry_budget_ms` | 50 | 单位 ms，`0` 取默认 |
+| 半帧静默超时 | `frame_idle_ms` | `frameIdle` | `frame_idle_ms` | 100 | 单位 ms，`0` = 关闭 |
+| 救帧次数 | `resync_tries` | `resyncTries` | `resync_tries` | 4 | 坏帧内最多重同步几次，`0` = 关闭救帧 |
+| 发送缓冲 | `tx_buf` / `tx_cap` | `txBuf`（切片） | `tx_buf`（切片） | 必填 | 同时用作重发副本，≥ `tx_min` |
+| 接收缓冲 | `rx_buf` / `rx_cap` | `rxBuf` | `rx_buf` | 必填 | 需容纳最长一帧，≥ `rx_min` |
+| 去重缓冲 | `dup_buf` / `dup_cap` | `dupBuf` | `dup_buf` | 可选 | 不给则不去重 |
 | 发送出口 | `write` / `ctx` | `write` / `ctx` | `write`（闭包） | 必填 | 把字节写到物理层 |
+| 原始帧钩子 | `on_raw_frame` / `raw_ctx` | `onRawFrame` / `rawCtx` | — | 可选 | 业务回调看不到帧，桥接 / 日志挂这里 |
+
+> **CRC 与回传不是配置项**：v0.11 起它们属于每帧的 `proto_ctrl`，由发送调用显式给；
+> 回传值本身由库从 0 自增分配。
 
 **缓冲区尺寸**：一帧最长 = `2 + 3(目标) + 3(源) + 4(指令) + 4(长度) + 数据长 + 2(CRC)`。
 实际用到 2 字节指令、≤8 字节数据时，`16` 字节足够；建议按最大数据长度 + 18 预留。
@@ -282,6 +299,12 @@ int fccf_frame_len(const uint8_t *data, uint32_t len);  /* 整帧字节数, -1 �
 按已收到的前缀推算整帧长度（含帧头与 CRC），纯函数，不依赖实例。用于串口中断判断
 "这帧收完了没有"，或在数据到达前提前拒绝超长帧。
 
+> **v0.11 起需要方向**：`rw=1` 的长度字段在请求里是声明、在应答里是计数，
+> 同一个前缀按请求算和按应答算长度不同，因此新增
+> `fccf_frame_len_ex(data, len, is_reply)`；不带方向的那个等价于 `is_reply=false`（按请求）。
+> Zig / Rust 对应 `frameLenEx(data, isReply)` / `frame_len_ex(bytes, is_reply)`。
+> 下面的示例仍是 v0.5 字节，仅供理解函数语义。
+
 - `-1` 同时表示"还没收全"和"非法"，**不能**用它判断坏帧（坏帧由 `feed` 上报 `0x04`）。
 - 不做 CRC 校验，也不判断是否发给本机。
 - 与 Zig / Rust 版行为一致，返回值上限 `0x7FFFFFFF`（与 C 的 `int` 对齐）。
@@ -411,6 +434,8 @@ void master_send(void)
 
 ## 5. Zig API
 
+> 完整说明见 [../zig/README.md](../zig/README.md)。本节只列签名与要点。
+
 ```zig
 const fccf = @import("fccf.zig");
 ```
@@ -419,20 +444,21 @@ const fccf = @import("fccf.zig");
 
 ```zig
 pub const Config = struct {
-    addr: u32 = 0,
-    dst: u32 = 0,
-    crc: bool = true,
-    echo: bool = true,
-    require_crc: bool = false, // 严格模式: 只认带 CRC 的帧
-    timeout: u32 = 10,
-    retry_budget: u32 = 50,
-    frame_idle: u32 = 100,     // 半帧静默超时, 0 = 关闭
-    resync_tries: u32 = 4,     // 坏帧内最多重同步几次, 0 = 关闭救帧
-    tx_buf: []u8,           // 必填, len >= 6
-    rx_buf: []u8,           // 必填, len >= 4
-    dup_buf: ?[]u8 = null,
-    write: ?WriteFn = null, // 必填
+    addr: u32 = 0,              // 本机地址, 0 = 不启用
+    dst: u32 = 0,               // 默认目标地址
+    role: Role = .both,         // 读帧方向: both / master / slave
+    requireCrc: bool = false,   // 严格模式
+    timeout: u32 = 10,          // 单次响应窗口 ms
+    retryBudget: u32 = 50,      // 事务总预算 ms
+    frameIdle: u32 = 100,       // 半帧静默超时, 0 = 关闭
+    resyncTries: u32 = 4,       // 坏帧内重同步次数
+    txBuf: []u8,                // 必填, len >= 6
+    rxBuf: []u8,                // 必填, len >= 4
+    dupBuf: ?[]u8 = null,       // 可选, 给了才去重
+    write: ?WriteFn = null,     // init 时必填
     ctx: ?*anyopaque = null,
+    onRawFrame: ?RawFn = null,  // 可选原始帧钩子
+    rawCtx: ?*anyopaque = null,
 };
 ```
 
@@ -441,134 +467,72 @@ pub const Config = struct {
 | 方法 | 说明 |
 | --- | --- |
 | `Node.init(cfg) Error!Node` | 校验缓冲与地址；`write` 为空返回 `NoWrite`，缓冲过小返回 `BadArg` |
-| `bindCmd(cmd, fn, user) Error!void` | 该指令无数据时触发 |
-| `bindCmdData(cmd, fn, user) Error!void` | 该指令带数据时触发 |
-| `bindData(fn, user)` | 裸数据帧，不需要指令号 |
-| `bindReply(fn, user)` | 应答到达 |
-| `bindError(code, fn, user) Error!void` | 按错误码；`err_any` 兜底 |
-| `sendCmd(dst, cmd) Error!void` | 只发指令；`cmd == 0` 返回 `BadArg` |
-| `sendCmdData(dst, cmd, data) Error!void` | 指令 + 数据 |
-| `sendData(dst, data) Error!void` | 裸数据帧 |
-| `feed(bytes) u32` | 返回完成帧数（含坏帧里救出来的帧） |
-| `feedByte(b) bool` | 单字节喂入，收齐一帧返回 `true` |
-| `poll(now_ms)` | 驱动重发 / 超时 / 半帧静默丢弃 |
-| `busy() bool` / `abort()` | 事务状态 / 放弃事务 |
-| `stats() Stats` | 抗干扰统计快照（`frames` / `bad` / `drop` / `resync`） |
+| `bind(cmd, fn, ctx) Error!void` | 按 `cmdCtrl`（去 `err` 位）绑命令；`user` 不参与匹配 |
+| `bindError(code, fn, ctx) Error!void` | 按错误码绑定；`Err.any` 兜底 |
+| `send(dst, proto, cmd, user, data, len) Error!void` | 只发一帧，不建事务 |
+| `request(dst, proto, cmd, user, data, len, onResp, ctx) Error!void` | 建事务，必须带 `protoEcho` |
+| `feed(bytes) usize` | 返回本次收齐的帧数（含坏帧里救回的帧） |
+| `poll(now) void` | 驱动 10 ms 重传与 50 ms 超时，建议 1 ms 一次 |
+| `busy() bool` / `abort() void` | 是否有在途事务 / 丢弃全部 |
+| `stats() Stats` | `frames` / `bad` / `drop` / `resync` / `unsupported` |
+| `Node.frameLen(bytes) i64` / `frameLenEx(bytes, isReply) i64` | 纯函数，非法或信息不足返回 `-1` |
 
-回调类型：
+**回传值由库从 0 自增分配**，`send` / `request` 都没有 `echo_value` 参数，
+应答原样回填；因此也没有按回传值取消事务的接口，只有 `abort()`。
 
-```zig
-pub const CmdFn  = *const fn (n: *Node, req: *const Frame, resp: *Response, user: ?*anyopaque) void;
-pub const DataFn = *const fn (n: *Node, f: *const Frame, user: ?*anyopaque) void;
-pub const ReplyFn= *const fn (n: *Node, f: *const Frame, user: ?*anyopaque) void;
-pub const ErrorFn= *const fn (n: *Node, code: u8, user: ?*anyopaque) void;
-```
-
-`user` 是**每条绑定各自的**上下文指针，处理函数里用 `@ptrCast(@alignCast(user.?))` 取回。
-绑定表容量是编译期常量：`cmd_slots = 12`（两张表各一份）、`err_slots = 6`。
-
-### 5.3 顶层函数
-
-不属于 `Node`，可直接调用（C 版 `fccf_frame_len`、Rust 版 `frame_len` 行为相同）：
-
-| 函数 | 说明 |
-| --- | --- |
-| `frameLen(bytes: []const u8) ?usize` | 按已收到的前缀推算整帧长度；信息不足 / 帧头不对 / 字段非法返回 `null` |
-| `crc16(data: []const u8) u16` | CRC16-Modbus，返回标准 CRC 寄存器值；线上按小端写出 |
-| `crc32(data: []const u8) u32` | CRC32-ISO-HDLC（zlib 兼容），`len_size=4` 时使用 |
-
-`frameLen` 是纯函数，不读也不改 `Node` 的解析状态，用于 USART 中断里判断"这帧收完了没有"：
+### 5.3 回调
 
 ```zig
-var buf: [256]u8 = undefined;
-var len: usize = 0;
+pub const Result = struct { code: u8 = fccf.Err.none, data: []const u8 = &.{} };
 
-fn onRxByte(b: u8) void {
-    buf[len] = b;
-    len += 1;
-    if (fccf.frameLen(buf[0..len])) |total| {
-        if (len == total) {                 // 收满整帧
-            _ = node.feed(buf[0..len]);     // 交给库解析（含地址过滤、CRC、应答）
-            len = 0;
-        }
-    } else if (len >= buf.len) {            // 头部非法，或缓冲将溢出
-        len = 0;                            // 丢弃，重新找帧头
-    }
-}
+pub const CmdFn   = *const fn (user: u32, in: []const u8, ctx: ?*anyopaque) Result;
+pub const ReplyFn = *const fn (user: u32, data: []const u8, ctx: ?*anyopaque) void;
+pub const ErrorFn = *const fn (code: u8, ctx: ?*anyopaque) void;
+pub const RawFn   = *const fn (f: *const Frame, ctx: ?*anyopaque) void;
 ```
 
-它与编解码规则完全一致（多字节字段小端、`ctrl` 宽度编码、地址段与 CRC 各按标志位加长），
-但**不做 CRC 校验、不判断是否发给本机**。长度域收全后，即使数据还没到也能给出目标长度，
-可用于提前判断超长帧：
-
-```zig
-fccf.frameLen(&.{ 0xAF, 0x05, 0x01, 0xFF });  // 259 = 2 + 1 指令 + 1 长度 + 255 数据
-fccf.frameLen(&.{ 0xAF, 0x41 });              // null: 声明了长度域但还没收到
-```
+业务回调只接触 `user` 与数据域；`Frame` 只出现在 `onRawFrame` 里
+（地址、回传值、控制字节都在那）。成功应答沿用请求的 `cmdCtrl` 与 `user`，
+用户只决定数据域。
 
 ### 5.4 示例
 
 ```zig
-const fccf = @import("fccf.zig");
-
-var tx: [64]u8 = undefined;
-var rx: [64]u8 = undefined;
-var dup: [64]u8 = undefined;
-var node: fccf.Node = undefined;
-
-const Ctx = struct { hits: u32 = 0 };
-var ctx5 = Ctx{};
-var ctx6 = Ctx{};
-
-fn uartWrite(_: ?*anyopaque, bytes: []const u8) void {
-    uart.send(bytes);
+fn onWrite(user: u32, in: []const u8, _: ?*anyopaque) fccf.Result {
+    _ = user;
+    _ = in;
+    return .{};                                  // 空应答
 }
 
-fn onCmd5(_: *fccf.Node, _: *const fccf.Frame, resp: *fccf.Response, user: ?*anyopaque) void {
-    const c: *Ctx = @ptrCast(@alignCast(user.?));
-    c.hits += 1;
-    resp.code = fccf.Err.none;
+fn onRead(_: u32, _: []const u8, _: ?*anyopaque) fccf.Result {
+    return .{ .data = &[_]u8{ 1, 2, 3, 4 } };
 }
 
-fn onCmd6(_: *fccf.Node, req: *const fccf.Frame, resp: *fccf.Response, user: ?*anyopaque) void {
-    const c: *Ctx = @ptrCast(@alignCast(user.?));
-    c.hits += 1;
-    if (req.data.len != 4) {
-        resp.code = fccf.Err.length;
-        return;
-    }
-    resp.code = fccf.Err.none;
-    resp.data = &[_]u8{ 1, 2, 3, 4 };
+fn onReply(_: u32, data: []const u8, _: ?*anyopaque) void {
+    _ = data;
 }
 
-fn onData(_: *fccf.Node, f: *const fccf.Frame, _: ?*anyopaque) void {
-    _ = f;
-}
-
-fn onErr(_: *fccf.Node, code: u8, _: ?*anyopaque) void {
-    _ = code;                       // fccf.Err.frame / fccf.Err.timeout
+fn onErr(code: u8, _: ?*anyopaque) void {
+    _ = code;                                    // Err.frame / Err.timeout
 }
 
 pub fn init() !void {
     node = try fccf.Node.init(.{
         .addr = 0x0000A5,
-        .tx_buf = &tx,
-        .rx_buf = &rx,
-        .dup_buf = &dup,
+        .role = .slave,
+        .txBuf = &tx,
+        .rxBuf = &rx,
+        .dupBuf = &dup,
         .write = uartWrite,
     });
-
-    try node.bindCmd(5, onCmd5, &ctx5);
-    try node.bindCmdData(6, onCmd6, &ctx6);
-    node.bindData(onData, null);
-    try node.bindError(fccf.Err.timeout, onErr, null);
+    try node.bind(0x10, onWrite, null);          // 写：1B user
+    try node.bind(0x54, onRead, null);           // 读：rw=1，1B user + 1B 长度
+    try node.bindError(fccf.Err.any, onErr, null);
 }
 
-pub fn loop() void {
-    node.poll(now_ms());
-    var buf: [32]u8 = undefined;
-    const n = uart.read(&buf);
-    if (n > 0) _ = node.feed(buf[0..n]);
+pub fn requestRead() !void {
+    // 读 4 字节：长度字段是声明值，不带数据；回传值由库分配
+    try node.request(0x00A5, fccf.protoEcho | fccf.protoA2, 0x54, 5, &.{}, 4, onReply, null);
 }
 ```
 
@@ -576,31 +540,33 @@ pub fn loop() void {
 
 ## 6. Rust API
 
+> 完整说明见 [../rust/README.md](../rust/README.md)。本节只列签名与要点。
+
 ```rust
-use fccf::{err, Config, Error, Frame, Node, Response, ERR_ANY};
+use fccf::{err, Config, Error, Node, Reply, Role};
 ```
 
 ### 6.1 `Config`
 
 ```rust
 pub struct Config<'a> {
-    pub addr: u32,
-    pub dst: u32,
-    pub crc: bool,
-    pub echo: bool,
-    pub require_crc: bool,
-    pub timeout_ms: u32,
-    pub retry_budget_ms: u32,
-    pub frame_idle_ms: u32,
-    pub resync_tries: u32,
-    pub tx_buf: &'a mut [u8],
-    pub rx_buf: &'a mut [u8],
-    pub dup_buf: Option<&'a mut [u8]>,
-    pub write: Option<Box<dyn FnMut(&[u8]) + 'a>>,
+    pub addr: u32,                       // 本机地址, 0 = 不启用
+    pub dst: u32,                        // 默认目标地址
+    pub role: Role,                      // 读帧方向: Both / Master / Slave
+    pub require_crc: bool,               // 严格模式
+    pub timeout_ms: u32,                 // 单次响应窗口 ms
+    pub retry_budget_ms: u32,            // 事务总预算 ms
+    pub frame_idle_ms: u32,              // 半帧静默超时, 0 = 关闭
+    pub resync_tries: u32,               // 坏帧内重同步次数
+    pub tx_buf: &'a mut [u8],            // 必填, len >= 6
+    pub rx_buf: &'a mut [u8],            // 必填, len >= 4
+    pub dup_buf: Option<&'a mut [u8]>,   // 可选, 给了才去重
+    pub write: Option<WriteFn<'a>>,      // init 时必填
+    pub on_raw_frame: Option<RawFn<'a>>, // 可选原始帧钩子
 }
 ```
 
-`Config::new(tx_buf, rx_buf)` 给出默认值（`crc/echo = true`、10 ms / 50 ms / 100 ms、`require_crc = false`），
+`Config::new(tx_buf, rx_buf)` 给出默认值（10 ms / 50 ms / 100 ms、`require_crc = false`），
 再按需改字段。缓冲以可变借用传入，`Node<'a>` 的生命周期不超过缓冲。
 
 ### 6.2 `Node`
@@ -608,90 +574,86 @@ pub struct Config<'a> {
 | 方法 | 说明 |
 | --- | --- |
 | `Node::new(cfg) -> Result<Node>` | 校验缓冲（`TX_MIN` / `RX_MIN`）、地址、`write` |
-| `bind_cmd(cmd, f) -> Result<()>` | 该指令无数据时触发；`cmd == 0` 返回 `Err(BadArg)` |
-| `bind_cmd_data(cmd, f) -> Result<()>` | 该指令带数据时触发 |
-| `bind_data(f)` | 裸数据帧 |
-| `bind_reply(f)` | 应答到达 |
-| `bind_error(code, f)` | 按错误码；`ERR_ANY` 兜底 |
-| `send_cmd(dst, cmd) -> Result<()>` | 只发指令 |
-| `send_cmd_data(dst, cmd, data) -> Result<()>` | 指令 + 数据 |
-| `send_data(dst, data) -> Result<()>` | 裸数据帧 |
-| `feed(bytes) -> u32` | 返回完成帧数（含坏帧里救出来的帧） |
+| `bind(cmd, f) -> Result<()>` | 按 `cmd_ctrl`（去 `err` 位）绑命令；`user` 不参与匹配 |
+| `bind_error(code, f) -> Result<()>` | 按错误码绑定；`err::ANY` 兜底 |
+| `send(dst, proto, cmd, user, data, len) -> Result<()>` | 只发一帧，不建事务 |
+| `request(dst, proto, cmd, user, data, len, on_resp) -> Result<()>` | 建事务，必须带 `PROTO_ECHO` |
+| `feed(bytes) -> usize` | 返回本次收齐的帧数（含坏帧里救回的帧） |
 | `feed_byte(b) -> bool` | 收齐一帧返回 `true` |
-| `poll(now_ms)` | 驱动重发 / 超时 / 半帧静默丢弃 |
-| `busy() -> bool` / `abort()` | 事务状态 / 放弃事务 |
-| `stats() -> Stats` | 抗干扰统计快照（`frames` / `bad` / `drop` / `resync` / `unsupported`）；Python 无 `unsupported` 字段 |
+| `poll(now_ms)` | 驱动 10 ms 重传与 50 ms 超时，建议 1 ms 一次 |
+| `busy() -> bool` / `abort()` | 是否有在途事务 / 丢弃全部 |
+| `stats() -> Stats` | `frames` / `bad` / `drop` / `resync` / `unsupported` |
+| `frame_len(bytes)` / `frame_len_ex(bytes, is_reply)` | 关联函数，非法或信息不足返回 `None` |
 
-Rust 的闭包拿不到 `&mut Node`，天然不会重入 `feed` / `poll`，无需额外保护。
+**回传值由库从 0 自增分配**：`send` / `request` 都没有 `echo_value` 参数，应答原样回填；
+因此也没有按回传值取消事务的接口，只有 `abort()`。
+`Error` 实现了 `Display` 与 `std::error::Error`，可以直接 `?`。绑定表 / 事务表是 `Vec`，
+容量仍受 `BIND_SLOTS` / `REQ_SLOTS` 约束。
 
-顶层函数（不在 `Node` 上）：`frame_len(bytes) -> Option<usize>` 按前缀推算整帧长度，
-`None` 表示信息不足或非法；`crc16(data) -> u16` 与 `crc32(data) -> u32` 分别计算两种校验。
-
-闭包类型（`a` 是 `Node` 的生命周期参数）：
+### 6.3 回调
 
 ```rust
-pub type CmdFn<'a>   = Box<dyn FnMut(&Frame<'_>, &mut Response<'_>) + 'a>;
-pub type DataFn<'a>  = Box<dyn FnMut(&Frame<'_>) + 'a>;
-pub type ReplyFn<'a> = Box<dyn FnMut(&Frame<'_>) + 'a>;
+pub struct Reply {
+    pub code: u8,       // 0 = 成功；非 0 由库组错误帧
+    pub data: Vec<u8>,  // 应答数据，可为空
+}
+
+pub type CmdFn<'a>   = Box<dyn FnMut(u32, &[u8]) -> Reply + 'a>;
+pub type ReplyFn<'a> = Box<dyn FnMut(u32, &[u8]) + 'a>;
 pub type ErrorFn<'a> = Box<dyn FnMut(u8) + 'a>;
+pub type RawFn<'a>   = Box<dyn FnMut(&Frame<'_>) + 'a>;
 ```
 
-**上下文就是闭包捕获**：Rust 没有 `void *user`，用 `move` 捕获 `Rc<RefCell<_>>`、句柄或计数器，
-每条绑定各持一份。绑定表是 `Vec`，没有条数上限；同号重复绑定为覆盖。
+业务回调只接触 `user` 与数据域；`Frame` 只出现在 `on_raw_frame` 里
+（地址、回传值、控制字节都在那）。成功应答沿用请求的 `cmd_ctrl` 与 `user`，
+用户只决定数据域与状态码。`Reply::ok()` 不产生分配，`Reply::data(&[..])` 复制一份数据
+——闭包没法把内部缓冲借出来，`Vec` 是借用检查器下的取舍。
 
-### 6.3 示例
+### 6.4 示例
 
 ```rust
-use core::cell::Cell;
-use fccf::{err, Config, Error, Node};
-use std::rc::Rc;
+use fccf::{err, Config, Error, Node, Reply, Role};
 
-fn main() -> Result<(), Error> {
-    let mut tx = [0u8; 64];
-    let mut rx = [0u8; 64];
-    let mut dup = [0u8; 64];
+fn on_write(user: u32, data: &[u8]) -> Reply {
+    let _ = (user, data);
+    Reply::ok()                                  // 空应答
+}
 
-    let mut cfg = Config::new(&mut tx, &mut rx);
+fn on_read(_: u32, _: &[u8]) -> Reply {
+    Reply::data(&[1, 2, 3, 4])
+}
+
+fn on_reply(_: u32, _: &[u8]) {}
+
+fn on_err(_code: u8) {
+    // 坏帧 / 超时 / 收到的错误帧
+}
+
+fn run(tx: &mut [u8], rx: &mut [u8], dup: &mut [u8]) -> Result<(), Error> {
+    let mut cfg = Config::new(tx, rx);
     cfg.addr = 0x0000A5;
-    cfg.dup_buf = Some(&mut dup);
+    cfg.role = Role::Slave;
+    cfg.dup_buf = Some(dup);
     cfg.write = Some(Box::new(|bytes: &[u8]| uart_send(bytes)));
 
     let mut node = Node::new(cfg)?;
+    node.bind(0x10, on_write)?;                  // 写：1B user
+    node.bind(0x54, on_read)?;                   // 读：rw=1，1B user + 1B 长度
+    node.bind_error(err::ANY, on_err)?;
 
-    let hits5 = Rc::new(Cell::new(0u32));
-    let h5 = hits5.clone();
-    node.bind_cmd(5, move |_req, resp| {
-        h5.set(h5.get() + 1);
-        resp.code = err::NONE;
-    })?;
-
-    node.bind_cmd_data(6, |req, resp| {
-        if req.data.len() != 4 {
-            resp.code = err::LENGTH;
-            return;
-        }
-        resp.code = err::NONE;
-        resp.data = &[1, 2, 3, 4];
-    })?;
-
-    node.bind_data(|_f| {});
-    node.bind_reply(|_f| {});
-    node.bind_error(err::TIMEOUT, |_code| {
-        // 5 次发送都没应答
-    });
-
-    for _ in 0..1 {
-        node.poll(now_ms());
+    loop {
         let mut buf = [0u8; 32];
         let n = uart_read(&mut buf);
         if n > 0 {
             node.feed(&buf[..n]);
         }
-        if !node.busy() {
-            node.send_cmd(0x000001, 5)?;
-        }
+        node.poll(now_ms());
     }
-    Ok(())
+}
+
+// 主机：读 4 字节（长度字段是声明值，不带数据；回传值由库分配）
+fn request_read(node: &mut Node<'_>) -> Result<(), Error> {
+    node.request(0x00A5, fccf::PROTO_ECHO | fccf::PROTO_A2, 0x54, 5, &[], 4, on_reply)
 }
 ```
 
@@ -769,18 +731,18 @@ assert sent[0].hex(" ").upper() == "AF 25 05 01 00"
 | 语言 | 开关入口 | 关闭示例 |
 | --- | --- | --- |
 | C | 编译期 `-D` 宏 | `-DFCCF_FEAT_CRC32=0 -DFCCF_FEAT_LONG=0` |
-| Zig | `fccf.zig` 顶部 `pub const feat_*` | `pub const feat_crc32 = false;` |
+| Zig | `fccf.zig` 顶部 `const feat*` | `const featCrc32 = false;`（改源码常量，无命令行开关） |
 | Rust | Cargo features | `cargo build --no-default-features --features feat-crc16` |
 | Verilog | module parameter | `fccf_rx #(.ENABLE_CRC32(0)) u_rx(...)` |
 
 | C 宏 | Zig 常量 | Rust feature | Verilog parameter |
 | --- | --- | --- | --- |
-| `FCCF_FEAT_ADDR` | `feat_addr` | `feat-addr` | `ENABLE_ADDR` |
-| `FCCF_FEAT_SRC` | `feat_src` | `feat-src` | `ENABLE_SRC` |
-| `FCCF_FEAT_ECHO` | `feat_echo` | `feat-echo` | `ENABLE_ECHO` |
-| `FCCF_FEAT_CRC16` | `feat_crc16` | `feat-crc16` | `ENABLE_CRC16` |
-| `FCCF_FEAT_CRC32` | `feat_crc32` | `feat-crc32` | `ENABLE_CRC32` |
-| `FCCF_FEAT_LONG` | `feat_long` | `feat-long` | `ENABLE_LONG` |
+| `FCCF_FEAT_ADDR` | `featAddr` | `feat-addr` | `ENABLE_ADDR` |
+| `FCCF_FEAT_SRC` | `featSrc` | `feat-src` | `ENABLE_SRC` |
+| `FCCF_FEAT_ECHO` | `featEcho` | `feat-echo` | `ENABLE_ECHO` |
+| `FCCF_FEAT_CRC16` | `featCrc16` | `feat-crc16` | `ENABLE_CRC16` |
+| `FCCF_FEAT_CRC32` | `featCrc32` | `feat-crc32` | `ENABLE_CRC32` |
+| `FCCF_FEAT_LONG` | `featLong` | `feat-long` | `ENABLE_LONG` |
 
 接收侧通过 `fccf_bind_error(FCCF_ERR_UNSUPPORTED, …)` 观察；`stats.unsupported` 计数。
 Verilog 侧通过 `err_code == 8'h12` 与 `stat_unsupported` 观察。
@@ -788,31 +750,31 @@ CRC 累加器按开关条件例化：C 用 `#if` 去掉查表与函数，Verilog
 
 ---
 
-## 9. 四语言对照
+## 9. 三语言对照
 
-| 能力 | C | Zig | Rust | Python |
-| --- | --- | --- | --- | --- |
-| 默认配置 | `fccf_config_default()` | `Config{}` 字段默认值 | `Config::new(tx, rx)` | `Config()` 字段默认值 |
-| 初始化 | `fccf_init(&n, &cfg)` | `Node.init(cfg)!` | `Node::new(cfg)?` | `Node(cfg)` |
-| 绑定指令 | `fccf_bind_cmd` | `bindCmd` | `bind_cmd` | `bind_cmd` |
-| 绑定指令+数据 | `fccf_bind_cmd_data` | `bindCmdData` | `bind_cmd_data` | `bind_cmd_data` |
-| 绑定裸数据 | `fccf_bind_data` | `bindData` | `bind_data` | `bind_data` |
-| 绑定应答 | `fccf_bind_reply` | `bindReply` | `bind_reply` | `bind_reply` |
-| 绑定错误 | `fccf_bind_error` | `bindError` | `bind_error` | `bind_error` |
-| 发送指令 | `fccf_send_cmd` | `sendCmd` | `send_cmd` | `send_cmd` |
-| 发送指令+数据 | `fccf_send_cmd_data` | `sendCmdData` | `send_cmd_data` | `send_cmd_data` |
-| 发送数据 | `fccf_send_data` | `sendData` | `send_data` | `send_data` |
-| 上下文传递 | `void *user` | `?*anyopaque` | 闭包捕获 | 闭包捕获 |
-| 绑定表容量 | `FCCF_CMD_SLOTS` / `FCCF_ERR_SLOTS` | `cmd_slots` / `err_slots` | 无上限（`Vec`） | 无上限（`dict`） |
-| 喂字节 | `fccf_feed` | `feed` / `feedByte` | `feed` / `feed_byte` | `feed` |
-| 周期驱动 | `fccf_poll` | `poll` | `poll` | `poll` |
-| 事务状态 | `fccf_busy` / `fccf_abort` | `busy` / `abort` | `busy` / `abort` | `busy` / `abort` |
-| CRC 计算 | `ModBusCRC16` / `Crc32ISOHDLC` | `crc16` / `crc32` | `crc16` / `crc32` | `crc16` / `crc32` |
-| 帧长预判 | `fccf_frame_len` | `frameLen` | `frame_len` | `frame_len` |
-| 抗干扰统计 | `fccf_stats_get` | `stats` | `stats` | `stats` |
-| 严格模式字段 | `require_crc` | `require_crc` | `require_crc` | `require_crc` |
-| 半帧超时字段 | `frame_idle_ms` | `frame_idle` | `frame_idle_ms` | `frame_idle_ms` |
-| 救帧次数字段 | `resync_tries` | `resync_tries` | `resync_tries` | `resync_tries` |
+Python / Verilog 仍停在 v0.5，接口与线上格式都不同，不列入本表（见第 7 节）。
+
+| 能力 | C | Zig | Rust |
+| --- | --- | --- | --- |
+| 默认配置 | `fccf_config_default()` | `Config{}` 字段默认值 | `Config::new(tx, rx)` |
+| 初始化 | `fccf_init(&n, &cfg)` | `Node.init(cfg)!` | `Node::new(cfg)?` |
+| 绑定命令 | `fccf_bind(cmd, fn, ctx)` | `bind(cmd, fn, ctx)` | `bind(cmd, closure)` |
+| 绑定错误 | `fccf_bind_error` | `bindError` | `bind_error` |
+| 单次发送 | `fccf_send(dst,proto,cmd,user,data,len)` | `send(dst,proto,cmd,user,data,len)` | `send(dst,proto,cmd,user,data,len)` |
+| 请求（建事务） | `fccf_request(...,data,len,on_resp,ctx)` | `request(...,data,len,onResp,ctx)` | `request(...,data,len,on_resp)` |
+| 回传值 | 库自增分配 | 库自增分配 | 库自增分配 |
+| 取消事务 | `fccf_abort` | `abort` | `abort` |
+| 喂字节 | `fccf_feed` | `feed` | `feed` / `feed_byte` |
+| 周期驱动 | `fccf_poll` | `poll` | `poll` |
+| 帧长预判 | `fccf_frame_len(_ex)` | `Node.frameLen(-Ex)` | `frame_len(_ex)` |
+| 抗干扰统计 | `fccf_stats_get` | `stats` | `stats` |
+| 命令处理函数 | `(user,in,in_len,out,out_len,ctx)` | `(user,in,ctx) -> Result` | `FnMut(u32,&[u8]) -> Reply` |
+| 应答回调 | `(user,data,len,ctx)` | `(user,data,ctx)` | `FnMut(u32,&[u8])` |
+| 原始帧钩子 | `cfg.on_raw_frame` | `cfg.onRawFrame` | `cfg.on_raw_frame` |
+| 上下文传递 | `void *ctx` | `?*anyopaque` | 闭包捕获 |
+| 绑定表容量 | `FCCF_BIND_SLOTS` | `bindSlots` | `BIND_SLOTS`（`Vec`，堆分配） |
+| 角色裁剪 | `FCCF_FEAT_MASTER` / `FCCF_FEAT_SLAVE` | 无（双角色） | 无（双角色） |
+| CRC 计算 | `ModBusCRC16` / `Crc32ISOHDLC` | `crc16` / `crc32` | `crc16` / `crc32` |
 
 ---
 
