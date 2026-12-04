@@ -7,11 +7,15 @@
 
 | 实现 | 源文件 | 用例 | 当前结果 |
 | --- | --- | --- | --- |
-| C | `c/src/fccf.c`、`c/src/crc.c` | `crc_test` 6 + `fccf_test` 156 + `trim_test` 多组合 | 162/162 通过 + 裁剪组合全通过 |
-| Zig | `zig/fccf.zig` | 38 个 `test` 块（裁剪另测） | 38/38 通过 |
-| Rust | `rust/src/lib.rs` | 36 个 `#[test]` + 1 doctest | 37/37 通过（裁剪组合另测） |
-| Python | `python/fccf.py` | `python/test_fccf.py` 47 条 | 47/47 通过 |
-| Verilog | `verilog/rtl/*.v` | `tb_fccf.v` 49 + `tb_trim.v` 12 条断言 + 8 组 diff | 61/61 通过，diff 一致 |
+| C | `c/src/fccf.c`、`c/src/crc.c` | `crc_test` 6 + `fccf_test` 185 + `trim_test` 多组合 | 191/191 通过 + 裁剪组合全通过 |
+| Zig | `zig/fccf.zig` | 19 个 `test` 块 | 19/19 通过 |
+| Rust | `rust/src/lib.rs` | 19 个 `#[test]` | 19/19 通过（各 feature 组合另测） |
+| Python | `python/fccf.py` | `python/test_fccf.py` 47 条 | 47/47 通过（仍为 v0.5 协议） |
+| Verilog | `verilog/rtl/*.v` | `tb_fccf.v` 49 + `tb_trim.v` 12 条断言 + 8 组 diff | 61/61 通过，diff 一致（仍为 v0.5） |
+
+> **注意**：上表数字为当前实测；第 4 节起的详细用例清单仍是 v0.3「指令模型」的旧描述，
+> 与 v0.10 的 `cmd_ctrl` 单键绑定、`user` 不参与匹配不一致，待整体重写。
+> 权威用例说明见 [../README.md](../README.md) 与各语言 README。
 
 ---
 
@@ -183,7 +187,7 @@ cargo test --offline --no-default-features --features feat-crc16,feat-long trimm
 | `Crc32ISOHDLC(zeros, 5) == 0xC622F71D` | 防止 CRC32 实现漂移 |
 | `Crc32ISOHDLC(zeros, 0) == 0x00000000` | init ^ xorout |
 
-### 4.2 协议、绑定与事务（`c/test/fccf_test.c`，156 条 / 48 组）
+### 4.2 协议、绑定与事务（`c/test/fccf_test.c`，183 条 / 50 组）
 
 | # | 组 | 断言数 | 覆盖点 |
 | --- | --- | --- | --- |

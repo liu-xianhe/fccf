@@ -5,8 +5,11 @@
 
 /* 解码状态 */
 enum {
-    ST_HEAD = 0,
-    ST_CTRL,
+    ST_H1 = 0,
+    ST_H2,
+    ST_PROTO,
+    ST_CMD,
+    ST_ECHO,
     ST_DST,
     ST_SRC,
     ST_USER,
@@ -15,9 +18,6 @@ enum {
     ST_CRC,
     ST_DONE,
 };
-
-#define FCCF_CMD_OK 0x4B4Fu /* "OK" 小端 */
-#define FCCF_CMD_ER 0x5245u /* "ER" 小端 */
 
 /* ---------------- 小工具 ---------------- */
 
@@ -28,37 +28,38 @@ static void put_le(uint8_t *p, uint32_t v, uint32_t n)
         p[i] = (uint8_t)(v >> (8u * i));
 }
 
-/* 值 -> 宽度编码(0/1/2/3), 编码 3 表示 4 字节 */
-static uint32_t width_code(uint32_t v)
-{
-    if (v == 0)
-        return FCCF_SIZE_NONE;
-    if (v <= 0xFFu)
-        return FCCF_SIZE_1;
-    if (v <= 0xFFFFu)
-        return FCCF_SIZE_2;
-    return FCCF_SIZE_4;
-}
-
+/* 宽度编码 0/1/2/3 -> 0/1/2/4 字节 */
 static uint32_t width_bytes(uint32_t code)
 {
     return code == FCCF_SIZE_4 ? 4u : code;
 }
 
-/* 帧尾校验宽度: 长度字段 4 字节 -> 4 字节 CRC32, 否则 2 字节 CRC16.
- * 入参是长度字段的实际字节数(0/1/2/4), 不是宽度编码。 */
-static uint32_t crc_bytes(uint32_t len_size)
+static uint32_t addr_width(uint8_t cmd)
 {
-    return len_size == 4u ? FCCF_CRC32_BYTES : FCCF_CRC16_BYTES;
+    return width_bytes((uint32_t)((cmd & FCCF_CMD_ADDR_MASK) >> FCCF_CMD_ADDR_POS));
 }
 
-/* 当前接收帧期望的校验字节数(0 = 无校验) */
+static uint32_t user_width(uint8_t cmd)
+{
+    return width_bytes((uint32_t)((cmd & FCCF_CMD_USER_MASK) >> FCCF_CMD_USER_POS));
+}
+
+static uint32_t len_width(uint8_t cmd)
+{
+    return width_bytes((uint32_t)((cmd & FCCF_CMD_LEN_MASK) >> FCCF_CMD_LEN_POS));
+}
+
+/* 线上的 CRC 宽度由长度字段实际字节数决定 */
+static uint32_t crc_bytes(uint32_t ls)
+{
+    return ls == 4u ? FCCF_CRC32_BYTES : FCCF_CRC16_BYTES;
+}
+
 static uint32_t rx_crc_bytes(const fccf *n)
 {
-    return (n->ctrl & FCCF_CTRL_CRC) ? crc_bytes(n->len_size) : 0u;
+    return (n->proto_ctrl & FCCF_PROTO_CRC) ? crc_bytes(n->len_size) : 0u;
 }
 
-/* 发送侧实际可用的校验字节数: 被裁剪的校验模式降级为 0(不带校验) */
 static uint32_t tx_crc_bytes(uint32_t ls)
 {
     if (ls == 4u) {
@@ -75,7 +76,28 @@ static uint32_t tx_crc_bytes(uint32_t ls)
 #endif
 }
 
-/* 去重指纹: 按编译进去的校验函数选, 都不在时用 FNV-1a */
+static uint32_t width_max(uint32_t w)
+{
+    if (w >= 4u) return 0xFFFFFFFFu;
+    return (1u << (8u * w)) - 1u;
+}
+
+static bool value_fits(uint32_t v, uint32_t w)
+{
+    if (w == 0u) return v == 0u;
+    if (v == FCCF_ADDR_RESERVED) return false;
+    return v <= width_max(w);
+}
+
+/* 错误消息命令键：保留请求的地址宽度，user 固定 2 字节承载错误码，
+ * 长度域清零，不再携带数据域。 */
+static uint8_t error_cmd_for(uint8_t cmd)
+{
+    return (uint8_t)((cmd & FCCF_CMD_ADDR_MASK) |
+                     (uint8_t)(FCCF_SIZE_2 << FCCF_CMD_USER_POS));
+}
+
+/* 去重指纹 */
 static uint32_t frame_fp(const uint8_t *p, uint32_t n)
 {
 #if FCCF_FEAT_CRC32
@@ -92,27 +114,24 @@ static uint32_t frame_fp(const uint8_t *p, uint32_t n)
 #endif
 }
 
-/* 控制字是否触碰了被裁剪掉的功能: 是则返回 FCCF_ERR_UNSUPPORTED, 否则 0.
- * 全部开关打开时整函数编译为空壳, 优化后无开销。 */
-static uint8_t unsupported_feature(uint8_t cb)
+/* 控制字是否触碰被裁剪掉的功能 */
+static uint8_t unsupported_feature(uint8_t proto, uint8_t cmd)
 {
-    uint32_t ls = 0u;
-#if (!FCCF_FEAT_ADDR) || (!FCCF_FEAT_SRC) || (!FCCF_FEAT_ECHO) || \
-    (!FCCF_FEAT_CRC16) || (!FCCF_FEAT_CRC32) || (!FCCF_FEAT_LONG)
-    ls = width_bytes((uint32_t)((cb & FCCF_LEN_MASK) >> FCCF_LEN_POS));
-#else
-    (void)cb;
-#endif
+    uint32_t ls = len_width(cmd);
+    (void)proto;
+    (void)cmd;
+    (void)ls;
+
 #if !FCCF_FEAT_ADDR
-    if (cb & FCCF_CTRL_ADDR_EN)
+    if (addr_width(cmd) != 0u)
         return FCCF_ERR_UNSUPPORTED;
 #endif
 #if !FCCF_FEAT_SRC
-    if (cb & FCCF_CTRL_M_S)
+    if (proto & FCCF_PROTO_M_S)
         return FCCF_ERR_UNSUPPORTED;
 #endif
 #if !FCCF_FEAT_ECHO
-    if (cb & FCCF_CTRL_ECHO)
+    if (proto & FCCF_PROTO_ECHO)
         return FCCF_ERR_UNSUPPORTED;
 #endif
 #if !FCCF_FEAT_LONG
@@ -120,14 +139,13 @@ static uint8_t unsupported_feature(uint8_t cb)
         return FCCF_ERR_UNSUPPORTED;
 #endif
 #if !FCCF_FEAT_CRC16
-    if ((cb & FCCF_CTRL_CRC) && ls != 4u)
+    if ((proto & FCCF_PROTO_CRC) && ls != 4u)
         return FCCF_ERR_UNSUPPORTED;
 #endif
 #if !FCCF_FEAT_CRC32
-    if ((cb & FCCF_CTRL_CRC) && ls == 4u)
+    if ((proto & FCCF_PROTO_CRC) && ls == 4u)
         return FCCF_ERR_UNSUPPORTED;
 #endif
-    (void)ls;
     return 0u;
 }
 
@@ -135,128 +153,150 @@ static uint8_t unsupported_feature(uint8_t cb)
 
 int fccf_frame_len(const uint8_t *data, uint32_t len)
 {
-    uint32_t us, ls, need, ulen, i;
-    uint8_t cb;
+    uint32_t aw, uw, lw, need, ulen, i;
+    uint8_t proto, cmd;
 
-    if (data == NULL || len < 2u || data[0] != FCCF_HEAD_FLAG)
+    if (!data || len < FCCF_HEADER_BYTES + 2u)
+        return -1;
+    if (data[0] != FCCF_HEAD1 || data[1] != FCCF_HEAD2)
         return -1;
 
-    cb = data[1];
-    if (unsupported_feature(cb))
-        return -1; /* 控制字触碰了被裁剪掉的功能 */
-    us = width_bytes((uint32_t)((cb & FCCF_USER_MASK) >> FCCF_USER_POS));
-    ls = width_bytes((uint32_t)((cb & FCCF_LEN_MASK) >> FCCF_LEN_POS));
+    proto = data[2];
+    cmd = data[3];
+    if ((proto & FCCF_PROTO_RESERVED_MASK) || (cmd & FCCF_CMD_RESERVED_MASK))
+        return -1;
+    if (unsupported_feature(proto, cmd))
+        return -1;
 
-    need = 2u;
-    if (cb & FCCF_CTRL_ADDR_EN)
-        need += FCCF_ADDR_BYTES;
-    if (cb & FCCF_CTRL_M_S)
-        need += FCCF_ADDR_BYTES;
-    need += us; /* 指令字段 */
+    aw = addr_width(cmd);
+    uw = user_width(cmd);
+    lw = len_width(cmd);
+    if ((proto & FCCF_PROTO_M_S) && aw == 0u)
+        return -1;
 
-    if (len < need + ls) /* 长度域还没收全, 算不出来 */
+    need = FCCF_HEADER_BYTES + 2u;
+    if (proto & FCCF_PROTO_ECHO) need += 2u;
+    if (aw) need += aw;
+    if (proto & FCCF_PROTO_M_S) need += aw;
+    need += uw;
+
+    if (len < need + lw)
         return -1;
 
     ulen = 0;
-    for (i = 0; i < ls; i++)
+    for (i = 0; i < lw; i++)
         ulen |= (uint32_t)data[need + i] << (8u * i);
 
-    /* 长度域 4 字节最大 4G: 先判溢出, 再累加 */
-    if (ulen > 0xFFFFFFFFu - need - ls)
+    if (ulen > 0xFFFFFFFFu - need - lw)
         return -1;
-    need += ls + ulen;
+    need += lw + ulen;
 
-    if (cb & FCCF_CTRL_CRC)
-        need += crc_bytes(ls);
+    if (proto & FCCF_PROTO_CRC)
+        need += crc_bytes(lw);
 
-    if (need > 0x7FFFFFFFu) /* 超出 int 可表达范围, 视为非法 */
+    if (need > 0x7FFFFFFFu)
         return -1;
     return (int)need;
 }
 
 /* ---------------- 编码 ---------------- */
 
-/* prefix >= 0 时在数据域前插入 1 字节(错误码); 返回帧长, 0 表示失败 */
-static uint32_t fccf_encode(fccf *n, bool addr_en, bool with_src,
-                            uint32_t dst, uint32_t src,
-                            uint32_t cmd, bool echo,
-                            int prefix, const void *data, uint32_t len)
+/* 返回帧长，0 表示失败。proto/cmd 完整指定线上格式。
+ * echo_value 仅在 ECHO 位打开时写出，位置紧跟 cmd_ctrl。 */
+static uint32_t fccf_encode(fccf *n, uint8_t proto, uint8_t cmd,
+                            uint32_t dst, uint32_t src, uint32_t user,
+                            uint16_t echo_value,
+                            const void *data, uint32_t len)
 {
     uint8_t *p = n->cfg.tx_buf;
-    uint32_t ulen = len + (prefix >= 0 ? 1u : 0u);
-    uint32_t uc = width_code(cmd);
-    uint32_t lc = width_code(ulen);
-    uint32_t us = width_bytes(uc);
-    uint32_t ls = width_bytes(lc);
-    /* TX 降级: 被裁剪的功能不生成对应控制位/字段 */
-#if !FCCF_FEAT_ADDR
-    addr_en = false;
-#endif
-#if !FCCF_FEAT_SRC
-    with_src = false;
-#endif
-#if !FCCF_FEAT_ECHO
-    echo = false;
-#endif
-    uint32_t crc_n = n->cfg.crc ? tx_crc_bytes(ls) : 0u;
-    uint32_t total = 2u + (addr_en ? FCCF_ADDR_BYTES : 0u) +
-                     (with_src ? FCCF_ADDR_BYTES : 0u) + us + ls + ulen + crc_n;
-    uint32_t i = 0;
-    uint8_t ctrl = 0;
+    uint32_t aw, uw, lw, crc_n, echo_n, total, i;
 
-#if !FCCF_FEAT_LONG
-    if (ls == 4u)
-        return 0; /* 4 字节长度被裁剪, 无法编码 */
-#endif
-    if (!p || total > n->cfg.tx_cap)
+    if (!p)
+        return 0;
+    if ((proto & FCCF_PROTO_RESERVED_MASK) || (cmd & FCCF_CMD_RESERVED_MASK))
         return 0;
 
-    if (with_src)
-        ctrl |= FCCF_CTRL_M_S;
-    if (crc_n)
-        ctrl |= FCCF_CTRL_CRC;
-    if (echo && cmd != 0)
-        ctrl |= FCCF_CTRL_ECHO;
-    if (addr_en)
-        ctrl |= FCCF_CTRL_ADDR_EN;
-    ctrl |= (uint8_t)(uc << FCCF_USER_POS);
-    ctrl |= (uint8_t)(lc << FCCF_LEN_POS);
+#if !FCCF_FEAT_ADDR
+    cmd &= (uint8_t)~FCCF_CMD_ADDR_MASK;
+    proto &= (uint8_t)~FCCF_PROTO_M_S;
+#endif
+#if !FCCF_FEAT_SRC
+    proto &= (uint8_t)~FCCF_PROTO_M_S;
+#endif
+#if !FCCF_FEAT_ECHO
+    proto &= (uint8_t)~FCCF_PROTO_ECHO;
+#endif
+#if !FCCF_FEAT_LONG
+    if (len_width(cmd) == 4u)
+        return 0;
+#endif
 
-    p[i++] = FCCF_HEAD_FLAG;
-    p[i++] = ctrl;
-    if (addr_en) {
-        put_le(&p[i], dst, FCCF_ADDR_BYTES);
-        i += FCCF_ADDR_BYTES;
+    aw = addr_width(cmd);
+    uw = user_width(cmd);
+    lw = len_width(cmd);
+    if ((proto & FCCF_PROTO_M_S) && aw == 0u)
+        return 0;
+    echo_n = (proto & FCCF_PROTO_ECHO) ? 2u : 0u;
+
+    if (!value_fits(user, uw))
+        return 0;
+    if (!value_fits(len, lw))
+        return 0;
+    if (aw) {
+        if (!value_fits(dst, aw) || !value_fits(src, aw))
+            return 0;
     }
-    if (with_src) {
-        put_le(&p[i], src, FCCF_ADDR_BYTES);
-        i += FCCF_ADDR_BYTES;
+
+    crc_n = (proto & FCCF_PROTO_CRC) ? tx_crc_bytes(lw) : 0u;
+    if ((proto & FCCF_PROTO_CRC) && crc_n == 0u)
+        proto &= (uint8_t)~FCCF_PROTO_CRC;
+
+    if (len > 0xFFFFFFFFu - FCCF_HEADER_BYTES - 2u - echo_n - 2u * aw - uw - lw - crc_n)
+        return 0;
+    total = FCCF_HEADER_BYTES + 2u + echo_n +
+            ((proto & FCCF_PROTO_M_S) ? 2u * aw : aw) + uw + lw + len + crc_n;
+    if (total > n->cfg.tx_cap)
+        return 0;
+
+    i = 0;
+    p[i++] = FCCF_HEAD1;
+    p[i++] = FCCF_HEAD2;
+    p[i++] = proto;
+    p[i++] = cmd;
+    if (echo_n) {
+        put_le(&p[i], echo_value, 2u);
+        i += 2u;
     }
-    if (us) {
-        put_le(&p[i], cmd, us);
-        i += us;
+    if (aw) put_le(&p[i], dst, aw);
+    i += aw;
+    if (proto & FCCF_PROTO_M_S) {
+        put_le(&p[i], src, aw);
+        i += aw;
     }
-    if (ls) {
-        put_le(&p[i], ulen, ls);
-        i += ls;
+    if (uw) {
+        put_le(&p[i], user, uw);
+        i += uw;
     }
-    if (prefix >= 0)
-        p[i++] = (uint8_t)prefix;
+    if (lw) {
+        put_le(&p[i], len, lw);
+        i += lw;
+    }
     if (len && data) {
         memcpy(&p[i], data, len);
         i += len;
     }
     if (crc_n) {
-        /* 覆盖范围: 校验字段之前的全部字节(帧头、控制字、地址、指令、长度、数据) */
 #if FCCF_FEAT_CRC32
-        if (ls == 4u)
+        if (lw == 4u) {
             put_le(&p[i], Crc32ISOHDLC(p, i), FCCF_CRC32_BYTES);
-        else
+        } else
 #endif
 #if FCCF_FEAT_CRC16
+        {
             put_le(&p[i], ModBusCRC16(p, i), FCCF_CRC16_BYTES);
+        }
 #else
-            (void)p;
+        (void)p;
 #endif
         i += crc_n;
     }
@@ -265,23 +305,25 @@ static uint32_t fccf_encode(fccf *n, bool addr_en, bool with_src,
 
 /* ---------------- 解码 ---------------- */
 
-static void handle_frame(fccf *n); /* 见后: 重同步救出帧时也要走同一条处理路径 */
+static void handle_frame(fccf *n);
 
 static void rx_reset(fccf *n)
 {
-    n->st = ST_HEAD;
+    n->st = ST_H1;
     n->pos = 0;
     n->need = 0;
     n->value = 0;
     n->data_len = 0;
+    n->addr_size = 0;
     n->user_size = 0;
     n->len_size = 0;
-    n->ctrl = 0;
+    n->proto_ctrl = 0;
+    n->cmd_ctrl = 0;
 }
 
 static void go_crc(fccf *n)
 {
-    if (n->ctrl & FCCF_CTRL_CRC) {
+    if (n->proto_ctrl & FCCF_PROTO_CRC) {
         n->st = ST_CRC;
         n->need = rx_crc_bytes(n);
         n->value = 0;
@@ -290,9 +332,6 @@ static void go_crc(fccf *n)
     }
 }
 
-/* 进入数据域. 返回 false 表示声明的长度装不进接收缓冲 -> 立即判坏帧.
- * 这一步是"不被噪声吞掉真帧"的关键: 噪声的 ctrl 字节常把长度域解释成
- * 一个很大的数, 若无条件等齐, 后面的合法帧会全部被吃进这个假帧里. */
 static bool go_data(fccf *n)
 {
     uint32_t tail = rx_crc_bytes(n);
@@ -302,13 +341,9 @@ static bool go_data(fccf *n)
     n->frame.data = NULL;
 
     if (room < tail || n->data_len > room - tail) {
-        /* 装不下: 这一帧作废。此时 need 已经是 0, 若把状态留在 ST_LEN/ST_USER,
-         * 下一个字节会按"字段内字节"处理, 8*(width-0) 可能等于 32 -> 左移 UB。
-         * 退回 ST_HEAD 但保留 pos, 让 rx_resync 仍能扫描已收字节。 */
-        n->st = ST_HEAD;
+        n->st = ST_H1;
         return false;
     }
-
     if (n->data_len) {
         n->frame.data = &n->cfg.rx_buf[n->pos];
         n->st = ST_DATA;
@@ -339,94 +374,127 @@ static bool go_user(fccf *n)
         n->value = 0;
         return true;
     }
-    n->frame.cmd = 0;
-    return go_len(n); /* data_len 为 0, 但仍可能因为放不下帧尾 CRC 而失败 */
+    n->frame.user = 0;
+    return go_len(n);
 }
 
 static bool go_src(fccf *n)
 {
-    if (n->ctrl & FCCF_CTRL_M_S) {
-        n->st = ST_SRC;
-        n->need = FCCF_ADDR_BYTES;
-        n->value = 0;
-        return true;
+    if (n->proto_ctrl & FCCF_PROTO_M_S) {
+        if (n->addr_size) {
+            n->st = ST_SRC;
+            n->need = n->addr_size;
+            n->value = 0;
+            return true;
+        }
     }
     n->frame.src = 0;
     return go_user(n);
 }
 
-/* 0 继续, 1 收齐一帧, -1 结构/校验错误, -2 长度或容量越界,
- * -3 控制字请求了被裁剪掉的功能(单独上报 UNSUPPORTED, 不做坏帧重同步).
- * 失败时不复位解析状态(由 fccf_feed 决定重同步还是彻底复位),
- * 这样已收字节还能被重新扫描, 救出夹在坏帧里的真帧. */
+static bool go_dst(fccf *n)
+{
+    if (n->addr_size) {
+        n->st = ST_DST;
+        n->need = n->addr_size;
+        n->value = 0;
+        return true;
+    }
+    return go_src(n);
+}
+
+/* 回传字段紧跟 cmd_ctrl，先于地址。 */
+static bool go_echo(fccf *n)
+{
+    if (n->proto_ctrl & FCCF_PROTO_ECHO) {
+        n->st = ST_ECHO;
+        n->need = 2u;
+        n->value = 0;
+        return true;
+    }
+    return go_dst(n);
+}
+
 static int rx_byte(fccf *n, uint8_t b)
 {
-    if (n->st == ST_HEAD) {
-        if (b != FCCF_HEAD_FLAG)
-            return 0; /* 帧外字节直接丢弃 */
-        if (!n->cfg.rx_buf || n->cfg.rx_cap < 2u)
+    if (n->st == ST_H1) {
+        if (b != FCCF_HEAD1)
+            return 0;
+        if (!n->cfg.rx_buf || n->cfg.rx_cap < FCCF_RX_MIN)
             return -1;
         n->pos = 0;
         n->cfg.rx_buf[n->pos++] = b;
-        n->st = ST_CTRL;
+        n->st = ST_H2;
         return 0;
     }
 
-    if (n->pos >= n->cfg.rx_cap) /* 兜底: 长度预判已挡住超长帧, 正常不会到这 */
+    if (n->pos >= n->cfg.rx_cap)
         return -2;
     n->cfg.rx_buf[n->pos++] = b;
 
-    /* 自检: 除 ST_CTRL(此时 need 本来就未赋值)外, 进入字段状态时 need 必须 >= 1。
-     * need 为 0 会让 8*(width-need) 溢出移位宽度(最多 32 位), 属于 UB。
-     * 正常路径不会到这里; 万一到了, 丢弃本帧重同步, 绝不能带病继续解析。 */
-    if (n->st != ST_CTRL && n->need == 0) {
-        n->st = ST_HEAD;
+    if (n->st != ST_H2 && n->st != ST_PROTO && n->st != ST_CMD && n->need == 0) {
+        n->st = ST_H1;
         return -1;
     }
 
     switch (n->st) {
-    case ST_CTRL:
-        /* 控制字节全 0: 没有地址、指令、长度、校验、回显, 这种"帧"承载
-         * 零信息, 只可能是噪声。按帧外字节处理: 不计数、不上报、不应答。 */
-        if (b == 0) {
-            rx_reset(n);
-            return 0;
-        }
-        /* 功能裁剪: 控制字请求了编译期关闭的功能 -> 不支持, 直接丢弃。
-         * 不进入正常解析, 不触发指令回调, 也不做坏帧救帧(避免噪声放大)。 */
-        {
-            uint8_t uns = unsupported_feature(b);
-            if (uns) {
-                rx_reset(n);
-                return -3;
-            }
-        }
-        /* 严格模式: 无校验的候选帧一律不认。噪声里 0xAF 后面跟一个
-         * crc 位为 0 的控制字节就可能凑成一个"合法"短帧, 这是误启动
-         * 的主要来源; 要求 CRC 后误判概率降到 1/65536 每帧头。 */
-        if (n->cfg.require_crc && !(b & FCCF_CTRL_CRC))
+    case ST_H2:
+        if (b != FCCF_HEAD2)
             return -1;
-        n->ctrl = b;
-        n->user_size = width_bytes((uint32_t)((b & FCCF_USER_MASK) >> FCCF_USER_POS));
-        n->len_size = width_bytes((uint32_t)((b & FCCF_LEN_MASK) >> FCCF_LEN_POS));
-        n->frame.echo = (b & FCCF_CTRL_ECHO) != 0;
-        n->frame.cmd = 0;
+        n->st = ST_PROTO;
+        break;
+
+    case ST_PROTO:
+        if (b & FCCF_PROTO_RESERVED_MASK)
+            return -1;
+        if (n->cfg.require_crc && !(b & FCCF_PROTO_CRC))
+            return -1;
+        n->proto_ctrl = b;
+        n->frame.proto_ctrl = b;
+        n->frame.echo = (b & FCCF_PROTO_ECHO) != 0;
+        n->frame.is_error = (b & FCCF_PROTO_TYPE) != 0;
+        n->st = ST_CMD;
+        break;
+
+    case ST_CMD: {
+        uint8_t uns;
+        if (b & FCCF_CMD_RESERVED_MASK)
+            return -1;
+        uns = unsupported_feature(n->proto_ctrl, b);
+        if (uns)
+            return -3;
+        n->cmd_ctrl = b;
+        n->addr_size = addr_width(b);
+        n->user_size = user_width(b);
+        n->len_size = len_width(b);
+        if ((n->proto_ctrl & FCCF_PROTO_M_S) && n->addr_size == 0u)
+            return -1;
+
+        n->frame.cmd_ctrl = b;
+        n->frame.user = 0;
+        n->frame.echo_value = 0;
         n->frame.dst = 0;
         n->frame.src = 0;
         n->frame.len = 0;
         n->frame.data = NULL;
         n->data_len = 0;
-        if (b & FCCF_CTRL_ADDR_EN) {
-            n->st = ST_DST;
-            n->need = FCCF_ADDR_BYTES;
-            n->value = 0;
-        } else if (!go_src(n)) {
-            return -2; /* 整帧放不下接收缓冲 */
+
+        if (!go_echo(n))
+            return -2;
+        break;
+    }
+
+    case ST_ECHO:
+        n->value |= (uint32_t)b << (8u * (2u - n->need));
+        if (--n->need == 0) {
+            n->frame.echo_value = (uint16_t)n->value;
+            if (!go_dst(n))
+                return -2;
         }
         break;
 
     case ST_DST:
-        n->value |= (uint32_t)b << (8u * (FCCF_ADDR_BYTES - n->need));
+        n->value |= (uint32_t)b << (8u * (n->addr_size - n->need));
         if (--n->need == 0) {
             n->frame.dst = n->value;
             if (!go_src(n))
@@ -435,7 +503,7 @@ static int rx_byte(fccf *n, uint8_t b)
         break;
 
     case ST_SRC:
-        n->value |= (uint32_t)b << (8u * (FCCF_ADDR_BYTES - n->need));
+        n->value |= (uint32_t)b << (8u * (n->addr_size - n->need));
         if (--n->need == 0) {
             n->frame.src = n->value;
             if (!go_user(n))
@@ -446,7 +514,7 @@ static int rx_byte(fccf *n, uint8_t b)
     case ST_USER:
         n->value |= (uint32_t)b << (8u * (n->user_size - n->need));
         if (--n->need == 0) {
-            n->frame.cmd = n->value;
+            n->frame.user = n->value;
             if (!go_len(n))
                 return -2;
         }
@@ -457,7 +525,7 @@ static int rx_byte(fccf *n, uint8_t b)
         if (--n->need == 0) {
             n->data_len = n->value;
             if (!go_data(n))
-                return -2; /* 声明的长度超出接收缓冲 */
+                return -2;
         }
         break;
 
@@ -468,10 +536,10 @@ static int rx_byte(fccf *n, uint8_t b)
 
     case ST_CRC: {
         uint32_t width = rx_crc_bytes(n);
+        uint32_t crc_len = n->pos - width;
+        bool ok;
         n->value |= (uint32_t)b << (8u * (width - n->need));
         if (--n->need == 0) {
-            uint32_t crc_len = n->pos - width; /* 校验字段之前的所有字节 */
-            bool ok;
 #if (FCCF_FEAT_CRC16 && FCCF_FEAT_CRC32)
             ok = (width == FCCF_CRC32_BYTES)
                    ? (Crc32ISOHDLC(n->cfg.rx_buf, crc_len) == n->value)
@@ -485,7 +553,7 @@ static int rx_byte(fccf *n, uint8_t b)
 #else
             (void)width;
             (void)crc_len;
-            ok = false; /* 两种校验都被裁剪, 带校验帧在 ST_CTRL 已被拒 */
+            ok = false;
 #endif
             if (!ok)
                 return -1;
@@ -501,23 +569,20 @@ static int rx_byte(fccf *n, uint8_t b)
     return n->st == ST_DONE ? 1 : 0;
 }
 
-/* 坏帧重同步: 噪声可能把一帧切开, 坏帧的字节里往往藏着真正的帧头.
- * 从当前帧头之后找下一个 0xAF 重放一遍, 救出嵌在里面的合法帧.
- * 重放次数有上限, 对抗性数据也只是多花几次线性扫描.
- * 源区间在写指针之后, 边读边写不会自我覆盖. */
+/* 坏帧重同步：在已收字节里找下一个 AF 55 重放 */
 static int rx_resync(fccf *n)
 {
     uint32_t end = n->pos;
     uint32_t tries = 0;
     int frames = 0;
 
-    while (tries < n->cfg.resync_tries && end >= 2u) {
+    while (tries < n->cfg.resync_tries && end >= FCCF_HEADER_BYTES) {
         uint32_t start = 0, k;
         int r = 0;
 
         tries++;
-        for (k = 1; k < end; k++) {
-            if (n->cfg.rx_buf[k] == FCCF_HEAD_FLAG) {
+        for (k = 1; k + 1 < end; k++) {
+            if (n->cfg.rx_buf[k] == FCCF_HEAD1 && n->cfg.rx_buf[k + 1] == FCCF_HEAD2) {
                 start = k;
                 break;
             }
@@ -533,7 +598,7 @@ static int rx_resync(fccf *n)
         }
         n->stat.resync++;
 
-        if (r == 1) { /* 夹在坏帧里的合法帧 */
+        if (r == 1) {
             handle_frame(n);
             rx_reset(n);
             n->stat.frames++;
@@ -541,22 +606,23 @@ static int rx_resync(fccf *n)
             return frames;
         }
         if (r == 0)
-            return frames; /* 半帧: 留着等后续字节, 静默超时会兜底 */
-        end = n->pos;      /* 又坏一次, 用更短的前缀再试 */
+            return frames;
+        end = n->pos;
     }
 
     rx_reset(n);
     return frames;
 }
 
-/* ---------------- 接收处理绑定 ---------------- */
+/* ---------------- 绑定与错误上报 ---------------- */
 
-static fccf_cmd_bind *find_cmd(fccf_cmd_bind *tbl, uint8_t cnt, uint32_t cmd)
+/* 命令匹配只看 cmd_ctrl 整字节；user 是随帧携带的可变定宽数据，不参与查找。 */
+static fccf_binding *find_bind(fccf *n, uint8_t cmd)
 {
     uint8_t i;
-    for (i = 0; i < cnt; i++) {
-        if (tbl[i].cmd == cmd)
-            return &tbl[i];
+    for (i = 0; i < n->bind_cnt; i++) {
+        if (n->binds[i].cmd_ctrl == cmd)
+            return &n->binds[i];
     }
     return NULL;
 }
@@ -571,7 +637,6 @@ static fccf_err_bind *find_err(fccf *n, uint8_t code)
     return NULL;
 }
 
-/* 错误上报: 精确码 -> 兜底码 -> 丢弃 */
 static void emit_error(fccf *n, uint8_t code)
 {
     fccf_err_bind *b = find_err(n, code);
@@ -579,155 +644,171 @@ static void emit_error(fccf *n, uint8_t code)
         b = find_err(n, FCCF_ERR_ANY);
     if (b && b->fn) {
         n->in_cb = true;
-        b->fn(n, code, b->user);
+        b->fn(n, code, b->ctx);
         n->in_cb = false;
     }
 }
 
-/* 指令分发: 有数据先找"指令+数据"表, 无数据先找"纯指令"表, 再互为退路 */
-static void dispatch_cmd(fccf *n, const fccf_frame *f, fccf_response *resp)
+/* ---------------- 事务 ---------------- */
+
+static fccf_txn *find_txn(fccf *n, uint16_t echo_value)
 {
-    fccf_cmd_bind *b;
-
-    if (f->len)
-        b = find_cmd(n->cmd_data_binds, n->cmd_data_cnt, f->cmd);
-    else
-        b = find_cmd(n->cmd_binds, n->cmd_cnt, f->cmd);
-
-    if (!b) {
-        if (f->len)
-            b = find_cmd(n->cmd_binds, n->cmd_cnt, f->cmd);
-        else
-            b = find_cmd(n->cmd_data_binds, n->cmd_data_cnt, f->cmd);
+    uint8_t i;
+    for (i = 0; i < FCCF_REQ_SLOTS; i++) {
+        if (n->txns[i].active && n->txns[i].echo_value == echo_value)
+            return &n->txns[i];
     }
-
-    if (!b) { /* 未绑定的指令号 */
-        resp->code = FCCF_ERR_UNKNOWN_CMD;
-        resp->data = NULL;
-        resp->len = 0;
-        return;
-    }
-
-    n->in_cb = true;
-    b->fn(n, f, resp, b->user);
-    n->in_cb = false;
+    return NULL;
 }
 
-/* ---------------- 帧处理 ---------------- */
-
-static bool is_reply_to_me(fccf *n, const fccf_frame *f)
+static void cache_reply(fccf *n, uint32_t len)
 {
-    if (!n->pending)
-        return false;
-    if (n->pend_echo) {
-        if (!f->echo || f->cmd != n->pend_cmd)
-            return false;
-        if ((n->ctrl & FCCF_CTRL_M_S) && n->pend_dst != 0 && f->src != n->pend_dst)
-            return false;
-        return true;
-    }
-    /* 老式应答: "OK" / "ER" */
-    return f->cmd == FCCF_CMD_OK || f->cmd == FCCF_CMD_ER;
-}
-
-/* 组应答并发出; resp 为空表示回 "OK" */
-static void send_reply(fccf *n, const fccf_frame *req, const fccf_response *resp)
-{
-    bool addr_en = (n->ctrl & FCCF_CTRL_ADDR_EN) != 0;
-    bool with_src = (n->ctrl & FCCF_CTRL_M_S) != 0;
-    uint32_t dst = 0;
-    uint32_t total;
-
-    if (addr_en) {
-        dst = with_src ? req->src : n->cfg.addr; /* 单地址模式下应答填自身 */
-        if (dst == 0)
-            dst = req->dst;
-    }
-
-    if (req->echo) {
-        uint8_t code = resp ? resp->code : FCCF_ERR_NONE;
-        total = fccf_encode(n, addr_en, with_src, dst, n->cfg.addr,
-                            req->cmd, true, code,
-                            resp ? resp->data : NULL, resp ? resp->len : 0);
-    } else if (resp && resp->code != FCCF_ERR_NONE) {
-        total = fccf_encode(n, addr_en, with_src, dst, n->cfg.addr,
-                            FCCF_CMD_ER, false, resp->code, NULL, 0);
-    } else {
-        total = fccf_encode(n, addr_en, with_src, dst, n->cfg.addr,
-                            FCCF_CMD_OK, false, -1, NULL, 0);
-    }
-
-    if (!total)
-        return;
-
-    if (n->cfg.write) {
-        n->in_cb = true; /* write 里重入本实例的 feed/poll 会被忽略 */
-        n->cfg.write(n->cfg.ctx, n->cfg.tx_buf, total);
-        n->in_cb = false;
-    }
-
-    /* 缓存应答, 供重发去重使用 */
-    if (n->cfg.dup_buf && total <= n->cfg.dup_cap) {
-        memcpy(n->cfg.dup_buf, n->cfg.tx_buf, total);
-        n->dup_len = total;
+    if (n->cfg.dup_buf && len && len <= n->cfg.dup_cap) {
+        memcpy(n->cfg.dup_buf, n->cfg.tx_buf, len);
+        n->dup_len = len;
         n->dup_tick = n->tick_ms;
         n->dup_valid = true;
     }
 }
 
+static void write_frame(fccf *n, uint32_t len)
+{
+    if (n->cfg.write) {
+        n->in_cb = true;
+        n->cfg.write(n->cfg.ctx, n->cfg.tx_buf, len);
+        n->in_cb = false;
+    }
+}
+
+static uint8_t reply_proto_of(uint8_t req_proto)
+{
+    return (uint8_t)(req_proto & (FCCF_PROTO_M_S | FCCF_PROTO_CRC | FCCF_PROTO_ECHO));
+}
+
+static uint32_t reply_dst(const fccf *n, const fccf_frame *req, uint8_t proto, uint8_t cmd)
+{
+    uint32_t d = 0;
+    if (addr_width(cmd) == 0u)
+        return 0;
+    d = (proto & FCCF_PROTO_M_S) ? req->src : n->cfg.addr;
+    if (d == 0u)
+        d = req->dst;
+    return d;
+}
+
+/* 成功应答：proto 继承请求的 m_s/crc/echo，type 保持正常；
+ * cmd_ctrl 可由 resp 指定（0 = 沿用请求）；回传值原样回填。 */
+static void send_ok_reply(fccf *n, const fccf_frame *req, const fccf_response *resp)
+{
+    uint8_t proto = reply_proto_of(req->proto_ctrl);
+    uint8_t cmd = (resp && resp->cmd_ctrl) ? resp->cmd_ctrl : req->cmd_ctrl;
+    uint32_t user = resp ? resp->user : req->user;
+    uint32_t total;
+
+    total = fccf_encode(n, proto, cmd, reply_dst(n, req, proto, cmd),
+                        n->cfg.addr, user, req->echo_value,
+                        resp ? resp->data : NULL, resp ? resp->len : 0u);
+    if (!total)
+        return;
+    write_frame(n, total);
+    cache_reply(n, total);
+}
+
+/* 错误消息：协议层闭环，type=1，错误码固定 2 字节 user，无长度/数据域；
+ * 回传值同样原样回填，便于主机按回传值结束事务。 */
+static void send_error_reply(fccf *n, const fccf_frame *req, uint8_t code)
+{
+    uint8_t proto = (uint8_t)(reply_proto_of(req->proto_ctrl) | FCCF_PROTO_TYPE_ERROR);
+    uint8_t cmd = error_cmd_for(req->cmd_ctrl);
+    uint32_t total;
+
+    total = fccf_encode(n, proto, cmd, reply_dst(n, req, proto, cmd),
+                        n->cfg.addr, (uint32_t)code, req->echo_value, NULL, 0u);
+    if (!total)
+        return;
+    write_frame(n, total);
+    cache_reply(n, total);
+}
+
+/* ---------------- 帧处理 ---------------- */
+
 static void handle_frame(fccf *n)
 {
     fccf_frame f = n->frame;
-    bool addr_en = (n->ctrl & FCCF_CTRL_ADDR_EN) != 0;
     uint32_t crc_len = n->pos - rx_crc_bytes(n);
-    uint32_t fp = frame_fp(n->cfg.rx_buf, crc_len); /* 去重指纹, 与帧校验宽度无关 */
+    uint32_t fp = frame_fp(n->cfg.rx_buf, crc_len);
+    fccf_txn *t;
 
-    if (addr_en && f.dst != n->cfg.addr)
-        return; /* 不是发给本机的, 静默丢弃 */
+    /* 事务匹配优先于从机地址过滤：
+     * 单地址总线模式下，应答携带的是从机自身地址，不是主机地址；
+     * 主机必须先按回传值认领应答，不能拿它去和本机地址比较。 */
+    if (!(f.proto_ctrl & FCCF_PROTO_ECHO))
+        t = NULL;
+    else
+        t = find_txn(n, f.echo_value);
 
-    if (is_reply_to_me(n, &f)) {
-        n->pending = false;
-        if (n->on_reply) {
+    if (f.is_error) {
+        uint8_t code = (f.user <= 0xFFu) ? (uint8_t)f.user : FCCF_ERR_UNSPEC;
+        if (t) {
+            t->active = false;
+            emit_error(n, code);
+            return;
+        }
+        if (n->addr_size && (n->cfg.addr == 0u || f.dst != n->cfg.addr))
+            return;
+        emit_error(n, code);
+        return;
+    }
+
+    if (t) {
+        fccf_reply_fn cb = t->on_resp;
+        void *ctx = t->ctx;
+        t->active = false;
+        if (cb) {
             n->in_cb = true;
-            n->on_reply(n, &f, n->reply_user);
+            cb(n, &f, ctx);
             n->in_cb = false;
         }
         return;
     }
 
-    if (f.cmd == FCCF_CMD_OK || f.cmd == FCCF_CMD_ER)
-        return; /* 无人认领的应答, 忽略 */
+    /* 从机地址过滤：地址不匹配静默丢弃，不应答、不回错误帧。
+     * addr_size=0 表示点对点直连，没有地址可过滤，保持原一对一行为。 */
+    if (n->addr_size && (n->cfg.addr == 0u || f.dst != n->cfg.addr))
+        return;
 
-    if (n->pending)
-        return; /* 等待应答期间不产生应答帧(单工事务模型) */
-
-    /* 重发去重: 窗口内重复的请求 -> 原样重发上次应答, 不重复执行 */
-    if (n->dup_valid && n->cfg.dup_buf && fp == n->dup_crc && n->dup_len &&
+    /* 从机请求去重 */
+    if (n->dup_valid && fp == n->dup_crc && n->dup_len &&
         (uint32_t)(n->tick_ms - n->dup_tick) < FCCF_DEDUP_MS) {
-        if (n->cfg.write) {
-            n->in_cb = true;
-            n->cfg.write(n->cfg.ctx, n->cfg.dup_buf, n->dup_len);
-            n->in_cb = false;
-        }
+        write_frame(n, n->dup_len);
         return;
     }
 
-    if (f.cmd) {
-        fccf_response resp;
-        resp.code = FCCF_ERR_NONE;
-        resp.data = NULL;
-        resp.len = 0;
-        dispatch_cmd(n, &f, &resp);
-        if (!n->pending)
-            send_reply(n, &f, &resp);
-    } else {
-        if (n->on_data) {
+    {
+        fccf_binding *b = find_bind(n, f.cmd_ctrl);
+        if (!b) {
+            send_error_reply(n, &f, FCCF_ERR_UNKNOWN_CMD);
+        } else {
+            fccf_response resp;
+            uint8_t code;
+            resp.cmd_ctrl = 0;
+            resp.user = 0;
+            resp.data = NULL;
+            resp.len = 0;
             n->in_cb = true;
-            n->on_data(n, &f, n->data_user);
+            code = b->fn(n, &f, &resp, b->ctx);
             n->in_cb = false;
+            if (code != FCCF_ERR_NONE)
+                send_error_reply(n, &f, code);
+            else {
+                uint8_t oc = resp.cmd_ctrl ? resp.cmd_ctrl : f.cmd_ctrl;
+                if (!value_fits(resp.len, len_width(oc)) ||
+                    !value_fits(resp.user, user_width(oc)))
+                    send_error_reply(n, &f, FCCF_ERR_LENGTH);
+                else
+                    send_ok_reply(n, &f, &resp);
+            }
         }
-        if (!n->pending)
-            send_reply(n, &f, NULL);
     }
 
     n->dup_crc = fp;
@@ -739,8 +820,6 @@ fccf_config fccf_config_default(void)
 {
     fccf_config c;
     memset(&c, 0, sizeof(c));
-    c.crc = true;
-    c.echo = true;
     c.timeout_ms = FCCF_TIMEOUT_MS;
     c.retry_budget_ms = FCCF_RETRY_BUDGET_MS;
     c.frame_idle_ms = FCCF_FRAME_IDLE_MS;
@@ -753,8 +832,8 @@ fccf_status fccf_init(fccf *n, const fccf_config *cfg)
     if (!n || !cfg)
         return FCCF_BAD_ARG;
     if (!cfg->tx_buf || cfg->tx_cap < FCCF_TX_MIN || !cfg->rx_buf || cfg->rx_cap < FCCF_RX_MIN)
-        return FCCF_BAD_ARG; /* 缓冲太小: 连最短的帧都装不下, 拒绝初始化 */
-    if (cfg->addr > FCCF_ADDR_MAX)
+        return FCCF_BAD_ARG;
+    if (cfg->addr > FCCF_ADDR_MAX || cfg->dst > FCCF_ADDR_MAX)
         return FCCF_BAD_ARG;
 
     memset(n, 0, sizeof(*n));
@@ -765,13 +844,10 @@ fccf_status fccf_init(fccf *n, const fccf_config *cfg)
         n->cfg.retry_budget_ms = FCCF_RETRY_BUDGET_MS;
     if (n->cfg.retry_budget_ms < n->cfg.timeout_ms)
         n->cfg.retry_budget_ms = n->cfg.timeout_ms;
-    /* 本机无校验能力(配置关闭 或 两种 CRC 都被编译掉)时严格模式无从谈起 */
 #if (!FCCF_FEAT_CRC16 && !FCCF_FEAT_CRC32)
-    n->cfg.crc = false;
+    n->cfg.require_crc = false;
 #endif
-    if (!n->cfg.crc)
-        n->cfg.require_crc = false;
-    if (!n->cfg.dup_buf || !n->cfg.dup_cap) { /* 半套配置当作"不去重" */
+    if (!n->cfg.dup_buf || !n->cfg.dup_cap) {
         n->cfg.dup_buf = NULL;
         n->cfg.dup_cap = 0;
     }
@@ -779,62 +855,31 @@ fccf_status fccf_init(fccf *n, const fccf_config *cfg)
     return FCCF_OK;
 }
 
-/* 绑定通用: 已存在则覆盖, 否则追加 */
-static fccf_status bind_cmd(fccf_cmd_bind *tbl, uint8_t *cnt, uint32_t cmd,
-                            fccf_cmd_fn fn, void *user)
+fccf_status fccf_bind(fccf *n, uint8_t cmd, fccf_cmd_fn fn, void *ctx)
 {
-    fccf_cmd_bind *b = find_cmd(tbl, *cnt, cmd);
+    fccf_binding *b;
 
+    if (!n || !fn || (cmd & FCCF_CMD_RESERVED_MASK))
+        return FCCF_BAD_ARG;
+
+    b = find_bind(n, cmd);
     if (!b) {
-        if (*cnt >= FCCF_CMD_SLOTS)
+        if (n->bind_cnt >= FCCF_BIND_SLOTS)
             return FCCF_NO_SPACE;
-        b = &tbl[(*cnt)++];
-        b->cmd = cmd;
+        b = &n->binds[n->bind_cnt++];
+        b->cmd_ctrl = cmd;
     }
     b->fn = fn;
-    b->user = user;
+    b->ctx = ctx;
     return FCCF_OK;
 }
 
-fccf_status fccf_bind_cmd(fccf *n, uint32_t cmd, fccf_cmd_fn fn, void *user)
-{
-    if (!n || !fn || cmd == 0)
-        return FCCF_BAD_ARG;
-    return bind_cmd(n->cmd_binds, &n->cmd_cnt, cmd, fn, user);
-}
-
-fccf_status fccf_bind_cmd_data(fccf *n, uint32_t cmd, fccf_cmd_fn fn, void *user)
-{
-    if (!n || !fn || cmd == 0)
-        return FCCF_BAD_ARG;
-    return bind_cmd(n->cmd_data_binds, &n->cmd_data_cnt, cmd, fn, user);
-}
-
-fccf_status fccf_bind_data(fccf *n, fccf_data_fn fn, void *user)
-{
-    if (!n || !fn)
-        return FCCF_BAD_ARG;
-    n->on_data = fn;
-    n->data_user = user;
-    return FCCF_OK;
-}
-
-fccf_status fccf_bind_reply(fccf *n, fccf_reply_fn fn, void *user)
-{
-    if (!n || !fn)
-        return FCCF_BAD_ARG;
-    n->on_reply = fn;
-    n->reply_user = user;
-    return FCCF_OK;
-}
-
-fccf_status fccf_bind_error(fccf *n, uint8_t code, fccf_error_fn fn, void *user)
+fccf_status fccf_bind_error(fccf *n, uint8_t code, fccf_error_fn fn, void *ctx)
 {
     fccf_err_bind *b;
 
     if (!n || !fn)
         return FCCF_BAD_ARG;
-
     b = find_err(n, code);
     if (!b) {
         if (n->err_cnt >= FCCF_ERR_SLOTS)
@@ -843,59 +888,112 @@ fccf_status fccf_bind_error(fccf *n, uint8_t code, fccf_error_fn fn, void *user)
         b->code = code;
     }
     b->fn = fn;
-    b->user = user;
+    b->ctx = ctx;
     return FCCF_OK;
 }
 
-fccf_status fccf_send_cmd(fccf *n, uint32_t dst, uint32_t cmd)
+static fccf_status submit(fccf *n, uint32_t dst,
+                          uint8_t proto, uint8_t cmd, uint32_t user,
+                          uint16_t echo_value, const void *data, uint32_t len,
+                          bool tracked, fccf_reply_fn on_resp, void *ctx)
 {
-    if (cmd == 0)
-        return FCCF_BAD_ARG; /* 无指令请用 fccf_send_data */
-    return fccf_send_cmd_data(n, dst, cmd, NULL, 0);
-}
-
-fccf_status fccf_send_data(fccf *n, uint32_t dst, const void *data, uint32_t len)
-{
-    return fccf_send_cmd_data(n, dst, 0, data, len);
-}
-
-fccf_status fccf_send_cmd_data(fccf *n, uint32_t dst, uint32_t cmd, const void *data, uint32_t len)
-{
+    uint8_t i;
+    fccf_txn *t = NULL;
     uint32_t d, total;
-    bool addr_en, with_src, echo;
+    bool echo = (proto & FCCF_PROTO_ECHO) != 0u;
 
     if (!n || !n->cfg.write)
         return FCCF_NO_WRITE;
-    if (n->pending)
-        return FCCF_TX_BUSY;
     if (len && !data)
         return FCCF_BAD_ARG;
+    if ((proto & (FCCF_PROTO_RESERVED_MASK | FCCF_PROTO_TYPE)) ||
+        (cmd & FCCF_CMD_RESERVED_MASK))
+        return FCCF_BAD_ARG;
 #if !FCCF_FEAT_LONG
-    if (len > 0xFFFFu)
-        return FCCF_DISABLED; /* 长数据被裁剪, 无法用 4 字节长度字段 */
+    if (len_width(cmd) == 4u)
+        return FCCF_DISABLED; /* 4 字节长度字段无法降级 */
 #endif
+    if (!value_fits(user, user_width(cmd)) || !value_fits(len, len_width(cmd)))
+        return FCCF_BAD_ARG;
+    if (tracked && !echo)
+        return FCCF_BAD_ARG; /* request 必须打开回传位，否则无法配对 */
 
     d = dst ? dst : n->cfg.dst;
     if (d > FCCF_ADDR_MAX)
         return FCCF_BAD_ARG;
-    addr_en = d != 0;
-    with_src = addr_en && n->cfg.addr != 0;
-    echo = n->cfg.echo && cmd != 0;
+#if FCCF_FEAT_SRC
+    if ((proto & FCCF_PROTO_M_S) &&
+        (addr_width(cmd) == 0u || n->cfg.addr == 0u))
+        return FCCF_BAD_ARG; /* 双地址模式必须同时有目标地址和本机源地址 */
+#endif
+#if FCCF_FEAT_ADDR
+    /* 单地址总线模式：多从机可能同时应答，主机必须串行。
+     * 双地址交换模式由交换设备串行桥接，允许并行登记。 */
+    if (addr_width(cmd) != 0u && !(proto & FCCF_PROTO_M_S)) {
+        for (i = 0; i < FCCF_REQ_SLOTS; i++) {
+            if (n->txns[i].active)
+                return FCCF_TX_BUSY;
+        }
+    }
+#endif
 
-    total = fccf_encode(n, addr_en, with_src, d, n->cfg.addr, cmd, echo, -1, data, len);
+    if (tracked) {
+        if (find_txn(n, echo_value))
+            return FCCF_TX_BUSY;
+        for (i = 0; i < FCCF_REQ_SLOTS; i++) {
+            if (!n->txns[i].active) {
+                t = &n->txns[i];
+                break;
+            }
+        }
+        if (!t)
+            return FCCF_NO_SPACE;
+    }
+
+    total = fccf_encode(n, proto, cmd, d, n->cfg.addr, user,
+                        echo_value, data, len);
     if (!total)
         return FCCF_NO_SPACE;
 
-    n->tx_len = total;
-    n->pend_cmd = cmd;
-    n->pend_dst = d;
-    n->pend_echo = echo;
-    n->pending = true;
-    n->retry = 0;
-    n->timer_valid = false;
+    if (tracked) {
+        t->active = true;
+        t->req_proto = proto;
+        t->req_cmd = cmd;
+        t->req_user = user;
+        t->echo_value = echo_value;
+        t->on_resp = on_resp;
+        t->ctx = ctx;
+        t->dst = d;
+        t->src = n->cfg.addr;
+        t->data = data;
+        t->len = len;
+        t->timer_valid = false;
+        t->timer_ms = 0;
+        t->start_ms = 0;
+        t->retry = 0;
+    }
 
-    n->cfg.write(n->cfg.ctx, n->cfg.tx_buf, total);
+    write_frame(n, total);
     return FCCF_OK;
+}
+
+fccf_status fccf_send(fccf *n, uint32_t dst,
+                      uint8_t proto, uint8_t cmd, uint32_t user,
+                      uint16_t echo_value, const void *data, uint32_t len)
+{
+    return submit(n, dst, proto, cmd, user, echo_value, data, len,
+                  false, NULL, NULL);
+}
+
+fccf_status fccf_request(fccf *n, uint32_t dst,
+                         uint8_t proto, uint8_t cmd, uint32_t user,
+                         uint16_t echo_value, const void *data, uint32_t len,
+                         fccf_reply_fn on_resp, void *ctx)
+{
+    if (!on_resp)
+        return FCCF_BAD_ARG;
+    return submit(n, dst, proto, cmd, user, echo_value, data, len,
+                  true, on_resp, ctx);
 }
 
 int fccf_feed(fccf *n, const uint8_t *data, uint32_t len)
@@ -906,11 +1004,10 @@ int fccf_feed(fccf *n, const uint8_t *data, uint32_t len)
 
     if (!n || !data || !len)
         return 0;
-    if (n->in_cb) /* 回调里重入: 丢弃这批字节, 保护解析状态不被改写 */
+    if (n->in_cb)
         return 0;
 
     n->rx_dirty = true;
-
     for (i = 0; i < len; i++) {
         int r = rx_byte(n, data[i]);
 
@@ -920,7 +1017,6 @@ int fccf_feed(fccf *n, const uint8_t *data, uint32_t len)
             n->stat.frames++;
             frames++;
         } else if (r == -3) {
-            /* 不支持的功能: 单独计数与上报, 不做坏帧救帧 */
             n->stat.unsupported++;
             if (!reported) {
                 reported = true;
@@ -931,10 +1027,7 @@ int fccf_feed(fccf *n, const uint8_t *data, uint32_t len)
                 n->stat.drop++;
             else
                 n->stat.bad++;
-
-            frames += rx_resync(n); /* 坏帧里可能夹着真帧, 先试着救出来 */
-
-            /* 一段噪声只上报一次, 避免抖动的线路把上层回调刷爆 */
+            frames += rx_resync(n);
             if (!reported) {
                 reported = true;
                 emit_error(n, FCCF_ERR_FRAME);
@@ -946,64 +1039,81 @@ int fccf_feed(fccf *n, const uint8_t *data, uint32_t len)
 
 void fccf_poll(fccf *n, uint32_t now_ms)
 {
-    if (!n)
-        return;
-    if (n->in_cb) /* 回调里重入: 忽略这一拍 */
+    uint8_t i;
+
+    if (!n || n->in_cb)
         return;
 
     n->tick_ms = now_ms;
-
-    /* 静默计时: 以"最后一批字节之后的第一次 poll"为起点,
-     * 避免 feed 发生在 poll 之前时被误判成早已超时 */
     if (n->rx_dirty) {
         n->last_rx_ms = now_ms;
         n->rx_dirty = false;
     }
 
-    /* 半帧静默超时: 丢掉残帧, 免得和后面无关的数据粘成一帧 */
-    if (n->st != ST_HEAD && n->cfg.frame_idle_ms &&
+    if (n->st != ST_H1 && n->cfg.frame_idle_ms &&
         (uint32_t)(now_ms - n->last_rx_ms) >= n->cfg.frame_idle_ms) {
         rx_reset(n);
         n->stat.drop++;
     }
 
-    if (!n->pending)
-        return;
+    for (i = 0; i < FCCF_REQ_SLOTS; i++) {
+        fccf_txn *t = &n->txns[i];
+        uint32_t total;
 
-    if (!n->timer_valid) { /* 首发后的第一拍开始计时 */
-        n->start_ms = now_ms;
-        n->timer_ms = now_ms;
-        n->timer_valid = true;
-        return;
+        if (!t->active)
+            continue;
+        if (!t->timer_valid) {
+            t->start_ms = now_ms;
+            t->timer_ms = now_ms;
+            t->timer_valid = true;
+            continue;
+        }
+        if ((uint32_t)(now_ms - t->timer_ms) < n->cfg.timeout_ms)
+            continue;
+        if ((uint32_t)(now_ms - t->start_ms) >= n->cfg.retry_budget_ms) {
+            t->active = false;
+            emit_error(n, FCCF_ERR_TIMEOUT);
+            continue;
+        }
+
+        total = fccf_encode(n, t->req_proto, t->req_cmd, t->dst, t->src,
+                            t->req_user, t->echo_value, t->data, t->len);
+        if (total)
+            write_frame(n, total);
+        t->retry++;
+        t->timer_ms = now_ms;
     }
-
-    if ((uint32_t)(now_ms - n->timer_ms) < n->cfg.timeout_ms)
-        return;
-
-    if ((uint32_t)(now_ms - n->start_ms) >= n->cfg.retry_budget_ms) {
-        n->pending = false;
-        emit_error(n, FCCF_ERR_TIMEOUT);
-        return;
-    }
-
-    if (n->cfg.write) {
-        n->in_cb = true;
-        n->cfg.write(n->cfg.ctx, n->cfg.tx_buf, n->tx_len); /* 原样重发 */
-        n->in_cb = false;
-    }
-    n->retry++;
-    n->timer_ms = now_ms;
 }
 
 bool fccf_busy(const fccf *n)
 {
-    return n && n->pending;
+    uint8_t i;
+    if (!n)
+        return false;
+    for (i = 0; i < FCCF_REQ_SLOTS; i++) {
+        if (n->txns[i].active)
+            return true;
+    }
+    return false;
 }
 
 void fccf_abort(fccf *n)
 {
-    if (n)
-        n->pending = false;
+    uint8_t i;
+    if (!n)
+        return;
+    for (i = 0; i < FCCF_REQ_SLOTS; i++)
+        n->txns[i].active = false;
+}
+
+void fccf_abort_req(fccf *n, uint16_t echo_value)
+{
+    fccf_txn *t;
+    if (!n)
+        return;
+    t = find_txn(n, echo_value);
+    if (t)
+        t->active = false;
 }
 
 void fccf_stats_get(const fccf *n, fccf_stats *out)

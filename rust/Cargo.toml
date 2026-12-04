@@ -1,8 +1,8 @@
 [package]
 name = "fccf"
-version = "0.6.0"
+version = "0.9.0"
 edition = "2021"
-description = "FCCF v0.5 轻量级串行帧协议（C/Zig/Rust/Python 接口一致，支持编译期功能裁剪）"
+description = "FCCF v0.9 轻量级串行帧协议（AF 55 双控制字节，(cmd_ctrl,user) 命令空间，单/双地址模式）"
 license = "MIT"
 
 [lib]
@@ -12,9 +12,9 @@ path = "src/lib.rs"
 # 功能裁剪：默认全开保持完整协议行为。
 # 关闭某 feature 后：发送侧自动降级（不生成对应字段），
 # 接收侧收到置位对应控制位的帧上报 err::UNSUPPORTED 并丢弃。
-#   feat-addr   目标/源地址段
-#   feat-src    主从源地址 (m_s)
-#   feat-echo   指令回显
+#   feat-addr   cmd_ctrl 中的可变地址字段（0/1/2/4 字节）
+#   feat-src    proto_ctrl 中的主从源地址 (m_s)
+#   feat-echo   proto_ctrl 中的 user 回显
 #   feat-crc16  CRC16 校验
 #   feat-crc32  CRC32 校验（长数据帧）
 #   feat-long   4 字节长度字段

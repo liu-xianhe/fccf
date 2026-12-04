@@ -11,211 +11,206 @@ extern "C" {
 #endif
 
 /* ------------------------------------------------------------------
- * 绑定表容量: 在包含本头文件前定义同名宏即可调整(编译期, 无动态分配)
- *   FCCF_CMD_SLOTS  指令绑定表槽位(纯指令表、指令+数据表各一份)
- *   FCCF_ERR_SLOTS  错误码绑定表槽位
+ * 编译期容量（无动态分配，在包含本头文件前定义同名宏即可调整）
+ *   FCCF_BIND_SLOTS  从机绑定表槽位，键为 cmd_ctrl（user 不参与匹配）
+ *   FCCF_REQ_SLOTS   主机在途事务表槽位
+ *   FCCF_ERR_SLOTS   错误码绑定表槽位
  * ------------------------------------------------------------------ */
-#ifndef FCCF_CMD_SLOTS
-#define FCCF_CMD_SLOTS 12u
+#ifndef FCCF_BIND_SLOTS
+#define FCCF_BIND_SLOTS 12u
+#endif
+#ifndef FCCF_REQ_SLOTS
+#define FCCF_REQ_SLOTS 8u
 #endif
 #ifndef FCCF_ERR_SLOTS
 #define FCCF_ERR_SLOTS 6u
 #endif
 
-/* 错误绑定的兜底码: 没有精确匹配时用这一条 */
+/* 错误绑定的兜底码 */
 #define FCCF_ERR_ANY 0xFFu
 
-/* 返回码。协议错误码(0x01..0x7F)在应答数据域, 这里的值只用于本地 API */
+/* 返回码。协议错误码(0x01..0x7F)在错误消息数据域，这里只用于本地 API */
 typedef enum {
     FCCF_OK = 0,
     FCCF_BAD_ARG = -1,   /* 参数非法 */
-    FCCF_NO_SPACE = -2,  /* 缓冲/绑定表不够 */
-    FCCF_TX_BUSY = -3,   /* 已有在途事务 */
+    FCCF_NO_SPACE = -2,  /* 缓冲/绑定表/事务表不够 */
+    FCCF_TX_BUSY = -3,   /* 同键已有在途事务 */
     FCCF_NO_WRITE = -4,  /* write 回调为空 */
     FCCF_DISABLED = -5,  /* 请求了被编译期裁剪掉的功能 */
 } fccf_status;
 
-/* 发送出口: 把一段字节写到串口/SPI 等物理层 */
+/* 发送出口 */
 typedef void (*fccf_write_fn)(void *ctx, const uint8_t *data, uint32_t len);
 
 typedef struct {
-    uint32_t addr; /* 本机地址 1..0xFFFE, 0 = 不启用地址 */
-    uint32_t dst;  /* 默认对端地址, 0 = 不启用地址 */
-    bool crc;      /* 带校验: len_size=4 用 CRC32-ISO-HDLC, 否则 CRC16-Modbus */
-    bool echo;     /* 请求是否要求指令回显 */
-    bool require_crc; /* 严格模式: 只接受控制字节带 CRC 的帧(需 crc=true) */
-    uint32_t timeout_ms;      /* 单轮超时, 默认 FCCF_TIMEOUT_MS */
-    uint32_t retry_budget_ms; /* 事务总预算, 默认 FCCF_RETRY_BUDGET_MS */
-    uint32_t frame_idle_ms;   /* 半帧静默超时, 默认 FCCF_FRAME_IDLE_MS, 0 = 关闭 */
-    uint32_t resync_tries;    /* 坏帧内最多重同步几次, 默认 FCCF_RESYNC_TRIES, 0 = 关闭救帧 */
-    uint8_t *tx_buf;          /* 发送缓冲(含重发副本), 必填, 至少 FCCF_TX_MIN 字节 */
+    uint32_t addr; /* 本机地址；0 = 不启用地址（点对点直连或主机无地址） */
+    uint32_t dst;  /* 默认目标地址，send/request 传 0 时用这个 */
+    bool require_crc; /* 严格模式: 只认带 CRC 的帧 */
+    uint32_t timeout_ms;
+    uint32_t retry_budget_ms;
+    uint32_t frame_idle_ms;
+    uint32_t resync_tries;
+    uint8_t *tx_buf;
     uint32_t tx_cap;
-    uint8_t *rx_buf;          /* 接收缓冲(一整帧), 必填, 至少 FCCF_RX_MIN 字节 */
+    uint8_t *rx_buf;
     uint32_t rx_cap;
-    uint8_t *dup_buf;         /* 可选: 重发去重缓存, NULL 表示不去重 */
+    uint8_t *dup_buf;
     uint32_t dup_cap;
-    fccf_write_fn write;      /* 发送出口, 必填 */
-    void *ctx;                /* 透传给 write */
+    fccf_write_fn write;
+    void *ctx;
 } fccf_config;
 
+/* 收到的帧。
+ * proto_ctrl 是协议公共位；cmd_ctrl 单独构成命令身份。
+ * user 是由 cmd_ctrl.user_size 声明的定宽短数据，可携带可变内容，
+ * 因此**不参与命令匹配**，只由用户处理函数自行解释。
+ * m_s=0 为单地址（总线：地址是从机身份），m_s=1 为双地址（目标 + 源，供交换设备）。
+ * echo 位打开时，帧内紧跟 cmd_ctrl 之后有 2 字节回传值 echo_value，
+ * 它属于协议层，不参与命令匹配，仅用于事务配对；应答必须原样回填。
+ * 错误帧（is_error）的 user 字段固定 2 字节，承载错误码；不再使用数据域。 */
 typedef struct {
-    uint32_t src; /* 源地址, 未启用地址时为 0 */
-    uint32_t dst; /* 目标地址, 未启用地址时为 0 */
-    uint32_t cmd; /* 指令号, 0 表示无指令(裸数据帧) */
-    bool echo;    /* 是否要求回显 */
+    uint8_t proto_ctrl;
+    uint8_t cmd_ctrl;
+    uint32_t src;
+    uint32_t dst;
+    uint32_t user;
+    uint16_t echo_value;
+    bool echo;
+    bool is_error;
     const uint8_t *data;
     uint32_t len;
 } fccf_frame;
 
-/* 从机应答内容: code 为协议错误码, data 为用户附加数据(错误码之后) */
+/* 从机成功应答内容。错误消息由库自动生成，不经过这里。
+ * 回传值由库从请求帧原样回填，不在此结构里指定。
+ * 应答 cmd_ctrl 可以与请求不同；0 表示沿用请求的 cmd_ctrl。 */
 typedef struct {
-    uint8_t code;
+    uint8_t cmd_ctrl;       /* 0 = 沿用请求的 cmd_ctrl */
+    uint32_t user;          /* 应答 user，须符合应答 cmd_ctrl 的 user_size */
     const void *data;
     uint32_t len;
 } fccf_response;
 
-/* 抗干扰统计: 只增不减, 用 fccf_stats_get 拷出来看.
- * frames 正常增长, bad/drop 长时间不涨说明线路干净; 涨得快多半是
- * 波特率/校验配置不一致或有别的设备在总线上说话。 */
 typedef struct {
-    uint32_t frames; /* 成功收齐的帧数 */
-    uint32_t bad;    /* 结构或 CRC 错误被丢弃的候选帧 */
-    uint32_t drop;   /* 超长(声明长度超出接收缓冲) / 半帧静默超时 */
-    uint32_t resync; /* 坏帧内部重新找到帧头的次数 */
-    uint32_t unsupported; /* 收到被裁剪掉功能的控制位而丢弃的帧 */
+    uint32_t frames;
+    uint32_t bad;
+    uint32_t drop;
+    uint32_t resync;
+    uint32_t unsupported;
 } fccf_stats;
 
 struct fccf;
 
-/* 指令处理: 填 resp 即可, 库负责组应答帧 */
-typedef void (*fccf_cmd_fn)(struct fccf *n, const fccf_frame *req, fccf_response *resp, void *user);
-/* 裸数据帧处理(无指令), 只能观察, 应答固定为 "OK" */
-typedef void (*fccf_data_fn)(struct fccf *n, const fccf_frame *f, void *user);
-/* 应答到达 */
-typedef void (*fccf_reply_fn)(struct fccf *n, const fccf_frame *f, void *user);
-/* 本地错误: 坏帧 / 超时, code 为 FCCF_ERR_* */
-typedef void (*fccf_error_fn)(struct fccf *n, uint8_t code, void *user);
+/* 从机：按 cmd_ctrl 命中；req->user 是定宽可变数据，由回调自行解释。
+ * 返回 0=成功并可填 resp，非 0=库自动组错误消息 */
+typedef uint8_t (*fccf_cmd_fn)(struct fccf *n, const fccf_frame *req,
+                               fccf_response *resp, void *ctx);
+/* 主机：成功应答到达回调（按回传值配对） */
+typedef void (*fccf_reply_fn)(struct fccf *n, const fccf_frame *f, void *ctx);
+/* 本地错误回调：坏帧 / 超时 / 收到的错误消息 / 不支持功能 */
+typedef void (*fccf_error_fn)(struct fccf *n, uint8_t code, void *ctx);
 
+/* 绑定项：键 = cmd_ctrl 整字节，proto_ctrl 与 user 都不参与，无退路。
+ * 一个 cmd_ctrl 只有一条绑定；user 的取值在运行时才由帧携带。 */
 typedef struct {
-    uint32_t cmd;
+    uint8_t cmd_ctrl;
     fccf_cmd_fn fn;
-    void *user;
-} fccf_cmd_bind;
+    void *ctx;
+} fccf_binding;
 
 typedef struct {
     uint8_t code; /* FCCF_ERR_ANY 表示兜底 */
     fccf_error_fn fn;
-    void *user;
+    void *ctx;
 } fccf_err_bind;
+
+/* 在途事务：主机 send / request 各占一槽。
+ * 事务键是 16 位回传值 echo_value（协议层），与 cmd_ctrl / user 无关。
+ * 重发时按这些参数重新编码，故调用者须保持 data 有效至事务结束。 */
+typedef struct {
+    bool active;
+    uint8_t req_proto;
+    uint8_t req_cmd;
+    uint32_t req_user;
+    uint16_t echo_value;
+    fccf_reply_fn on_resp;
+    void *ctx;
+    uint32_t dst;
+    uint32_t src;
+    const uint8_t *data;
+    uint32_t len;
+    bool timer_valid;
+    uint32_t timer_ms;
+    uint32_t start_ms;
+    uint32_t retry;
+} fccf_txn;
 
 typedef struct fccf {
     fccf_config cfg;
 
-    /* 解码状态 */
     uint8_t st;
-    uint32_t pos;
-    uint32_t need;
-    uint32_t value;
-    uint32_t data_len;
-    uint32_t user_size;
-    uint32_t len_size;
-    uint8_t ctrl;
+    uint32_t pos, need, value, data_len;
+    uint32_t addr_size, user_size, len_size;
+    uint8_t proto_ctrl, cmd_ctrl;
     fccf_frame frame;
-    bool in_cb;      /* 正在用户回调里: 重入的 feed/poll 直接忽略 */
-    bool rx_dirty;   /* 上一拍 poll 之后收到过字节 */
-    uint32_t last_rx_ms; /* 静默计时起点(第一次安静的 poll) */
+    bool in_cb;
+    bool rx_dirty;
+    uint32_t last_rx_ms;
+    uint32_t tick_ms;
     fccf_stats stat;
 
-    /* 在途事务 */
-    bool pending;
-    bool timer_valid;
-    bool pend_echo;
-    uint32_t timer_ms; /* 上次发送时刻 */
-    uint32_t start_ms; /* 事务起始时刻, 用于预算判定 */
-    uint32_t retry;
-    uint32_t tx_len;
-    uint32_t tick_ms;
-    uint32_t pend_cmd;
-    uint32_t pend_dst;
+    /* 从机绑定表 */
+    fccf_binding binds[FCCF_BIND_SLOTS];
+    uint8_t bind_cnt;
+    fccf_err_bind err_binds[FCCF_ERR_SLOTS];
+    uint8_t err_cnt;
 
-    /* 重发去重 */
+    /* 主机在途事务表 */
+    fccf_txn txns[FCCF_REQ_SLOTS];
+
+    /* 重发去重（最近一次从机应答） */
     bool dup_valid;
     uint32_t dup_crc;
     uint32_t dup_tick;
     uint32_t dup_len;
-
-    /* 接收处理绑定 */
-    fccf_cmd_bind cmd_binds[FCCF_CMD_SLOTS];      /* 纯指令 */
-    fccf_cmd_bind cmd_data_binds[FCCF_CMD_SLOTS]; /* 指令 + 数据 */
-    uint8_t cmd_cnt;
-    uint8_t cmd_data_cnt;
-    fccf_data_fn on_data;
-    void *data_user;
-    fccf_reply_fn on_reply;
-    void *reply_user;
-    fccf_err_bind err_binds[FCCF_ERR_SLOTS];
-    uint8_t err_cnt;
 } fccf;
 
-/* 默认配置: 10 ms 单轮超时, 50 ms 预算, 带校验与回显 */
 fccf_config fccf_config_default(void);
-
-/* 初始化: 绑定缓冲、地址与发送出口; 同时清空全部处理绑定 */
 fccf_status fccf_init(fccf *n, const fccf_config *cfg);
 
-/* ---------------- 接收处理绑定 ----------------
- * 指令按指令号绑定, 每条指令带自己的用户指针:
- *   fccf_bind_cmd      该指令不带数据时触发
- *   fccf_bind_cmd_data 该指令带数据时触发
- * 查找时先找精确表, 找不到再退回另一张表, 都找不到回 FCCF_ERR_UNKNOWN_CMD。
- * 同一指令号重复绑定即覆盖。表满返回 FCCF_NO_SPACE。
+/* 从机绑定：只按 cmd_ctrl 整字节精确匹配，重复绑定同 cmd_ctrl 即覆盖；满返回 NO_SPACE。
+ * user 不参与绑定：同一条命令的 user 字段允许逐帧变化（序号、子类型、参数标签等）。 */
+fccf_status fccf_bind(fccf *n, uint8_t cmd_ctrl,
+                      fccf_cmd_fn fn, void *ctx);
+fccf_status fccf_bind_error(fccf *n, uint8_t code, fccf_error_fn fn, void *ctx);
+
+/* 主机发送。
+ * proto_ctrl 指定协议公共位（地址模式/CRC/回传/正常消息）；type 位由库管理。
+ * cmd_ctrl 完整指定命令字段格式（地址/user/长度宽度），它本身就是命令键。
+ * user 是随帧携带的定宽数据，发送时显式给值，但不受绑定约束。
+ * echo_value 在 proto_ctrl 的 ECHO 位打开时写到 cmd_ctrl 之后；
+ * request 要求 ECHO 位打开，回传值是事务唯一键，应答必须原样回填。
+ * m_s=1 时必须同时提供非 0 的目标地址和本机源地址（cfg.addr != 0）。
  */
-fccf_status fccf_bind_cmd(fccf *n, uint32_t cmd, fccf_cmd_fn fn, void *user);
-fccf_status fccf_bind_cmd_data(fccf *n, uint32_t cmd, fccf_cmd_fn fn, void *user);
+fccf_status fccf_send(fccf *n, uint32_t dst,
+                      uint8_t proto_ctrl, uint8_t cmd_ctrl, uint32_t user,
+                      uint16_t echo_value,
+                      const void *data, uint32_t len);
+fccf_status fccf_request(fccf *n, uint32_t dst,
+                         uint8_t proto_ctrl, uint8_t cmd_ctrl, uint32_t user,
+                         uint16_t echo_value,
+                         const void *data, uint32_t len,
+                         fccf_reply_fn on_resp, void *ctx);
 
-/* 裸数据帧(无指令)绑定: 不绑定指令号 */
-fccf_status fccf_bind_data(fccf *n, fccf_data_fn fn, void *user);
-
-/* 应答绑定 */
-fccf_status fccf_bind_reply(fccf *n, fccf_reply_fn fn, void *user);
-
-/* 错误绑定: 按错误码; code = FCCF_ERR_ANY 为兜底 */
-fccf_status fccf_bind_error(fccf *n, uint8_t code, fccf_error_fn fn, void *user);
-
-/* ---------------- 发送 (异步, 需 fccf_poll 驱动重发) ----------------
- * 三档各用最小帧格式, 宽度自动选择(见 README「发送格式选择」):
- *   fccf_send_cmd       只发指令, 不带长度字段
- *   fccf_send_data      裸数据, 无指令字段
- *   fccf_send_cmd_data  指令 + 数据
- */
-fccf_status fccf_send_cmd(fccf *n, uint32_t dst, uint32_t cmd);
-fccf_status fccf_send_data(fccf *n, uint32_t dst, const void *data, uint32_t len);
-fccf_status fccf_send_cmd_data(fccf *n, uint32_t dst, uint32_t cmd, const void *data, uint32_t len);
-
-/* ---------------- 帧长预判 ----------------
- * 按「已经收到了 data 这 len 个字节的前缀」推算整帧长度(含帧头与 CRC)。
- * 返回整帧字节数; 信息不足(长度域都没收全)、帧头不对或字段非法时返回 -1。
- *
- * 纯函数, 不依赖 fccf 实例、不读也不改解析状态, 适合在串口中断里
- * 判断"这帧收完没有", 或提前拒绝超长帧。规则与编解码完全一致:
- * 多字节字段小端, ctrl 的宽度编码决定指令 / 长度字段大小;
- * 帧尾校验宽度由长度字段决定: 4 字节长度 -> 4 字节 CRC32, 否则 2 字节 CRC16。
- * 注意: 不做 CRC 校验, 也不判断是否发给本机。
- */
+/* 帧长预判：纯函数，信息不足/帧头错/字段非法返回 -1 */
 int fccf_frame_len(const uint8_t *data, uint32_t len);
 
-/* 喂入接收字节: 返回本次收齐的帧数(含坏帧里重同步救出来的帧).
- * 坏帧会先尝试重同步, 救不出来才丢弃; 一次调用最多上报一次 FCCF_ERR_FRAME.
- * 在回调里重入调用会被忽略(返回 0), 不改变解析状态. */
 int fccf_feed(fccf *n, const uint8_t *data, uint32_t len);
-
-/* 周期驱动(建议 1 ms): 处理超时重发、超时上报、半帧静默丢弃 */
 void fccf_poll(fccf *n, uint32_t now_ms);
 
-bool fccf_busy(const fccf *n); /* 是否有在途事务 */
-void fccf_abort(fccf *n);      /* 放弃在途事务 */
-
-/* 拷出抗干扰统计(只读快照); out 为空则什么都不做 */
+bool fccf_busy(const fccf *n);
+void fccf_abort(fccf *n);
+void fccf_abort_req(fccf *n, uint16_t echo_value);
 void fccf_stats_get(const fccf *n, fccf_stats *out);
 
 #ifdef __cplusplus
